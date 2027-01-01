@@ -34,6 +34,208 @@ const ROUTE_RESTART: u32 = 8u32
 const ROUTE_UPDATE: u32 = 9u32
 const ROUTE_ROLLBACK: u32 = 10u32
 const ROUTE_TEST_ESCALATION: u32 = 11u32
+const ROUTE_V1_UPDATE_POST: u32 = 12u32
+const ROUTE_V1_UPDATE_GET: u32 = 13u32
+const ROUTE_V1_METRICS: u32 = 14u32
+const ROUTE_METRICS: u32 = 15u32
+
+priv fn tower_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(http.Method.Get, "/", ROUTE_DASHBOARD)?
+    b.add(http.Method.Get, "/health", ROUTE_HEALTH)?
+    b.add(http.Method.Get, "/api/status", ROUTE_STATUS)?
+    b.add(http.Method.Get, "/api/history", ROUTE_HISTORY)?
+    b.add(http.Method.Get, "/api/incidents", ROUTE_INCIDENTS)?
+    b.add(http.Method.Get, "/api/logs", ROUTE_LOGS)?
+    b.add(http.Method.Post, "/api/run", ROUTE_RUN)?
+    b.add(http.Method.Post, "/api/container/restart", ROUTE_RESTART)?
+    b.add(http.Method.Post, "/api/container/update", ROUTE_UPDATE)?
+    b.add(http.Method.Post, "/api/container/rollback", ROUTE_ROLLBACK)?
+    b.add(http.Method.Post, "/api/test-escalation", ROUTE_TEST_ESCALATION)?
+    b.add(http.Method.Post, "/v1/update", ROUTE_V1_UPDATE_POST)?
+    b.add(http.Method.Get, "/v1/update", ROUTE_V1_UPDATE_GET)?
+    b.add(http.Method.Get, "/v1/metrics", ROUTE_V1_METRICS)?
+    b.add(http.Method.Get, "/metrics", ROUTE_METRICS)?
+}
+
+priv fn bearer_authorized(req: http.Request, api_token: Option<str>) -> bool {
+    match api_token {
+        .None => true,
+        .Some(tok) => {
+            if tok.is_empty() {
+                return true
+            }
+            match req.bearer() {
+                .Some(provided) => provided == tok,
+                .None => false,
+            }
+        }
+    }
+}
+
+priv fn unauthorized_json() -> http.Response {
+    json_resp(401u16, "{\"error\":\"unauthorized\"}")
+        .with_header("WWW-Authenticate", "Bearer")
+}
+
+priv fn tower_handle_request(
+    mut req: http.Request,
+    state: std.sync.Shared<std.sync.Mutex<bloodtower.runner.TowerRuntimeState>>,
+    db_path: str,
+    cmd_sink: std.sync.Sink<DaemonCommand>,
+    log_broker: std.sync.Shared<std.sync.Mutex<LogBroker>>,
+    api_token: Option<str>,
+    metrics_enabled: bool,
+) -> http.Response needs { std.sys.Clock, std.sys.Fs } {
+    let rid = req.route_id()
+    let now = bloodtower.runner.now_unix_secs()
+
+    if rid == ROUTE_HEALTH {
+        let (ok, running) = std.sync.Shared.with_mutex(state) { st =>
+            (st.docker_connected, st.running_cycle)
+        }
+        let body = "{\"status\":\"ok\",\"version\":\"${bloodtower_core.VERSION}\",\"docker_connected\":${ok},\"running\":${running}}"
+        return json_resp(200u16, body)
+    }
+
+    if rid == ROUTE_STATUS {
+        let body = std.sync.Shared.with_mutex(state) { st =>
+            render_status_json(st, now)
+        }
+        return json_resp(200u16, body)
+    }
+
+    if rid == ROUTE_HISTORY {
+        let body = render_history_json(db_path)
+        return json_resp(200u16, body)
+    }
+
+    if rid == ROUTE_INCIDENTS {
+        let body = render_incidents_json(db_path)
+        return json_resp(200u16, body)
+    }
+
+    if rid == ROUTE_LOGS {
+        return handle_logs_request(req, log_broker)
+    }
+
+    if rid == ROUTE_V1_METRICS || rid == ROUTE_METRICS {
+        if !metrics_enabled {
+            return text_resp(404u16, "text/plain; charset=utf-8", "metrics disabled\n")
+        }
+        if !bearer_authorized(req, api_token) {
+            return text_resp(401u16, "text/plain; charset=utf-8", "Unauthorized\n")
+        }
+        let body = std.sync.Shared.with_mutex(state) { st =>
+            render_metrics(st, now)
+        }
+        return text_resp(200u16, "text/plain; version=0.0.4; charset=utf-8", body)
+    }
+
+    if rid == ROUTE_V1_UPDATE_POST || rid == ROUTE_V1_UPDATE_GET {
+        if !bearer_authorized(req, api_token) {
+            return unauthorized_json()
+        }
+        let already_running = std.sync.Shared.with_mutex(state) { st => st.running_cycle }
+        if already_running {
+            return json_resp(409u16, "{\"accepted\":false,\"message\":\"update cycle already in progress\"}")
+        }
+        let dry_run = parse_run_dry_flag(req, false)
+        match cmd_sink.try_send(DaemonCommand.RunCycle { dry_run }) {
+            .Ok(()) => {
+                return json_resp(202u16, "{\"accepted\":true,\"source\":\"v1/update\"}")
+            }
+            .Err(_) => {
+                return json_resp(409u16, "{\"accepted\":false,\"message\":\"command queue full\"}")
+            }
+        }
+    }
+
+    if rid == ROUTE_RUN || rid == ROUTE_RESTART || rid == ROUTE_UPDATE || rid == ROUTE_ROLLBACK || rid == ROUTE_TEST_ESCALATION {
+        if !bearer_authorized(req, api_token) {
+            return unauthorized_json()
+        }
+    }
+
+    if rid == ROUTE_RUN {
+        let already_running = std.sync.Shared.with_mutex(state) { st => st.running_cycle }
+        if already_running {
+            return json_resp(409u16, "{\"accepted\":false,\"message\":\"update cycle already in progress\"}")
+        }
+        let default_dry = std.sync.Shared.with_mutex(state) { st => st.dry_run_default }
+        let dry_run = parse_run_dry_flag(req, default_dry)
+        match cmd_sink.try_send(DaemonCommand.RunCycle { dry_run }) {
+            .Ok(()) => {
+                return json_resp(202u16, "{\"accepted\":true,\"dry_run\":${dry_run}}")
+            }
+            .Err(_) => {
+                return json_resp(409u16, "{\"accepted\":false,\"message\":\"command queue full\"}")
+            }
+        }
+    }
+
+    if rid == ROUTE_RESTART {
+        let id = parse_id_from_req(req)
+        if id.is_empty() {
+            return json_resp(400u16, "{\"error\":\"missing id\"}")
+        }
+        let esc_id = bloodtower_core.json_escape(id)
+        match cmd_sink.try_send(DaemonCommand.RestartContainer { id: id.clone() }) {
+            .Ok(()) => {
+                return json_resp(202u16, "{\"accepted\":true,\"id\":\"${esc_id}\"}")
+            }
+            .Err(_) => {
+                return json_resp(409u16, "{\"accepted\":false,\"message\":\"command queue full\"}")
+            }
+        }
+    }
+
+    if rid == ROUTE_UPDATE {
+        let name = parse_name_from_req(req)
+        if name.is_empty() {
+            return json_resp(400u16, "{\"error\":\"missing name\"}")
+        }
+        let default_dry = std.sync.Shared.with_mutex(state) { st => st.dry_run_default }
+        let dry_run = parse_run_dry_flag(req, default_dry)
+        let esc_name = bloodtower_core.json_escape(name)
+        match cmd_sink.try_send(DaemonCommand.UpdateContainer { name: name.clone(), dry_run }) {
+            .Ok(()) => {
+                return json_resp(202u16, "{\"accepted\":true,\"name\":\"${esc_name}\",\"dry_run\":${dry_run}}")
+            }
+            .Err(_) => {
+                return json_resp(409u16, "{\"accepted\":false,\"message\":\"command queue full\"}")
+            }
+        }
+    }
+
+    if rid == ROUTE_ROLLBACK {
+        let name = parse_name_from_req(req)
+        if name.is_empty() {
+            return json_resp(400u16, "{\"error\":\"missing name\"}")
+        }
+        let esc_name = bloodtower_core.json_escape(name)
+        match cmd_sink.try_send(DaemonCommand.RollbackContainer { name: name.clone() }) {
+            .Ok(()) => {
+                return json_resp(202u16, "{\"accepted\":true,\"name\":\"${esc_name}\"}")
+            }
+            .Err(_) => {
+                return json_resp(409u16, "{\"accepted\":false,\"message\":\"command queue full\"}")
+            }
+        }
+    }
+
+    if rid == ROUTE_TEST_ESCALATION {
+        match cmd_sink.try_send(DaemonCommand.TestEscalation) {
+            .Ok(()) => {
+                return json_resp(202u16, "{\"accepted\":true}")
+            }
+            .Err(_) => {
+                return json_resp(409u16, "{\"accepted\":false,\"message\":\"command queue full\"}")
+            }
+        }
+    }
+
+    text_resp(200u16, "text/html; charset=utf-8", DASHBOARD_HTML)
+}
 
 /// Built-in dark Web UI & JSON API served via `http.App` (default `:8080`).
 pub layer TowerApp(
@@ -44,131 +246,30 @@ pub layer TowerApp(
 ): http.App
 needs { std.sys.Clock, std.sys.Fs } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        b.add(http.Method.Get, "/", ROUTE_DASHBOARD)?
-        b.add(http.Method.Get, "/health", ROUTE_HEALTH)?
-        b.add(http.Method.Get, "/api/status", ROUTE_STATUS)?
-        b.add(http.Method.Get, "/api/history", ROUTE_HISTORY)?
-        b.add(http.Method.Get, "/api/incidents", ROUTE_INCIDENTS)?
-        b.add(http.Method.Get, "/api/logs", ROUTE_LOGS)?
-        b.add(http.Method.Post, "/api/run", ROUTE_RUN)?
-        b.add(http.Method.Post, "/api/container/restart", ROUTE_RESTART)?
-        b.add(http.Method.Post, "/api/container/update", ROUTE_UPDATE)?
-        b.add(http.Method.Post, "/api/container/rollback", ROUTE_ROLLBACK)?
-        b.add(http.Method.Post, "/api/test-escalation", ROUTE_TEST_ESCALATION)?
+        tower_routes(mut b)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
-        let rid = req.route_id()
-        let now = bloodtower.runner.now_unix_secs()
+        tower_handle_request(mut req, state, db_path, cmd_sink, log_broker, .None, true)
+    }
+}
 
-        if rid == ROUTE_HEALTH {
-            let (ok, running) = std.sync.Shared.with_mutex(state) { st =>
-                (st.docker_connected, st.running_cycle)
-            }
-            let body = "{\"status\":\"ok\",\"version\":\"${bloodtower_core.VERSION}\",\"docker_connected\":${ok},\"running\":${running}}"
-            return json_resp(200u16, body)
-        }
+/// Built-in dark Web UI & JSON API with optional HTTP API bearer auth and Prometheus metrics toggle.
+pub layer TowerAppWithAuth(
+    state: std.sync.Shared<std.sync.Mutex<bloodtower.runner.TowerRuntimeState>>,
+    db_path: str,
+    cmd_sink: std.sync.Sink<DaemonCommand>,
+    log_broker: std.sync.Shared<std.sync.Mutex<LogBroker>>,
+    api_token: Option<str>,
+    metrics_enabled: bool,
+): http.App
+needs { std.sys.Clock, std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        tower_routes(mut b)?
+    }
 
-        if rid == ROUTE_STATUS {
-            let body = std.sync.Shared.with_mutex(state) { st =>
-                render_status_json(st, now)
-            }
-            return json_resp(200u16, body)
-        }
-
-        if rid == ROUTE_HISTORY {
-            let body = render_history_json(db_path)
-            return json_resp(200u16, body)
-        }
-
-        if rid == ROUTE_INCIDENTS {
-            let body = render_incidents_json(db_path)
-            return json_resp(200u16, body)
-        }
-
-        if rid == ROUTE_LOGS {
-            return handle_logs_request(req, log_broker)
-        }
-
-        if rid == ROUTE_RUN {
-            let already_running = std.sync.Shared.with_mutex(state) { st => st.running_cycle }
-            if already_running {
-                return json_resp(409u16, "{\"accepted\":false,\"message\":\"update cycle already in progress\"}")
-            }
-            let default_dry = std.sync.Shared.with_mutex(state) { st => st.dry_run_default }
-            let dry_run = parse_run_dry_flag(req, default_dry)
-            match cmd_sink.try_send(DaemonCommand.RunCycle { dry_run }) {
-                .Ok(()) => {
-                    return json_resp(202u16, "{\"accepted\":true,\"dry_run\":${dry_run}}")
-                }
-                .Err(_) => {
-                    return json_resp(409u16, "{\"accepted\":false,\"message\":\"command queue full\"}")
-                }
-            }
-        }
-
-        if rid == ROUTE_RESTART {
-            let id = parse_id_from_req(req)
-            if id.is_empty() {
-                return json_resp(400u16, "{\"error\":\"missing id\"}")
-            }
-            let esc_id = bloodtower_core.json_escape(id)
-            match cmd_sink.try_send(DaemonCommand.RestartContainer { id: id.clone() }) {
-                .Ok(()) => {
-                    return json_resp(202u16, "{\"accepted\":true,\"id\":\"${esc_id}\"}")
-                }
-                .Err(_) => {
-                    return json_resp(409u16, "{\"accepted\":false,\"message\":\"command queue full\"}")
-                }
-            }
-        }
-
-        if rid == ROUTE_UPDATE {
-            let name = parse_name_from_req(req)
-            if name.is_empty() {
-                return json_resp(400u16, "{\"error\":\"missing name\"}")
-            }
-            let default_dry = std.sync.Shared.with_mutex(state) { st => st.dry_run_default }
-            let dry_run = parse_run_dry_flag(req, default_dry)
-            let esc_name = bloodtower_core.json_escape(name)
-            match cmd_sink.try_send(DaemonCommand.UpdateContainer { name: name.clone(), dry_run }) {
-                .Ok(()) => {
-                    return json_resp(202u16, "{\"accepted\":true,\"name\":\"${esc_name}\",\"dry_run\":${dry_run}}")
-                }
-                .Err(_) => {
-                    return json_resp(409u16, "{\"accepted\":false,\"message\":\"command queue full\"}")
-                }
-            }
-        }
-
-        if rid == ROUTE_ROLLBACK {
-            let name = parse_name_from_req(req)
-            if name.is_empty() {
-                return json_resp(400u16, "{\"error\":\"missing name\"}")
-            }
-            let esc_name = bloodtower_core.json_escape(name)
-            match cmd_sink.try_send(DaemonCommand.RollbackContainer { name: name.clone() }) {
-                .Ok(()) => {
-                    return json_resp(202u16, "{\"accepted\":true,\"name\":\"${esc_name}\"}")
-                }
-                .Err(_) => {
-                    return json_resp(409u16, "{\"accepted\":false,\"message\":\"command queue full\"}")
-                }
-            }
-        }
-
-        if rid == ROUTE_TEST_ESCALATION {
-            match cmd_sink.try_send(DaemonCommand.TestEscalation) {
-                .Ok(()) => {
-                    return json_resp(202u16, "{\"accepted\":true}")
-                }
-                .Err(_) => {
-                    return json_resp(409u16, "{\"accepted\":false,\"message\":\"command queue full\"}")
-                }
-            }
-        }
-
-        text_resp(200u16, "text/html; charset=utf-8", DASHBOARD_HTML)
+    fn handle(mut req: http.Request) -> http.Response {
+        tower_handle_request(mut req, state, db_path, cmd_sink, log_broker, api_token, metrics_enabled)
     }
 }
 
@@ -340,6 +441,72 @@ priv fn hex_nibble(c: u8) -> Option<u8> {
         return .Some(c - 'A' + 10u8)
     }
     .None
+}
+
+/// Render Prometheus text exposition metrics including Watchtower-compatible aliases.
+pub fn render_metrics(st: bloodtower.runner.TowerRuntimeState, now_s: i64) -> str {
+    let uptime = if st.started_at > 0 && now_s >= st.started_at {
+        now_s - st.started_at
+    } else {
+        0
+    }
+    let wt: (u64, u64, u64, u64) = match st.last_run {
+        .Some(r) => (r.scanned, r.updated, r.failed, r.skipped),
+        .None => (0u64, 0u64, 0u64, 0u64),
+    }
+    let wt_scanned = wt.0
+    let wt_updated = wt.1
+    let wt_failed = wt.2
+    let wt_skipped = wt.3
+    let out = "# HELP bloodtower_up Whether the BloodTower daemon is running.\n"
+    out.push("# TYPE bloodtower_up gauge\n")
+    out.push("bloodtower_up 1\n")
+    out.push("# HELP bloodtower_uptime_seconds Daemon uptime in seconds.\n")
+    out.push("# TYPE bloodtower_uptime_seconds gauge\n")
+    out.push("bloodtower_uptime_seconds ${uptime}\n")
+    out.push("# HELP bloodtower_scans_total Total update scan cycles executed.\n")
+    out.push("# TYPE bloodtower_scans_total counter\n")
+    out.push("bloodtower_scans_total ${st.scans_total}\n")
+    out.push("# HELP bloodtower_containers_scanned_total Total containers scanned across cycles.\n")
+    out.push("# TYPE bloodtower_containers_scanned_total counter\n")
+    out.push("bloodtower_containers_scanned_total ${st.total_scanned}\n")
+    out.push("# HELP bloodtower_containers_updated_total Total containers updated across cycles.\n")
+    out.push("# TYPE bloodtower_containers_updated_total counter\n")
+    out.push("bloodtower_containers_updated_total ${st.total_updated}\n")
+    out.push("# HELP bloodtower_containers_failed_total Total containers failed across cycles.\n")
+    out.push("# TYPE bloodtower_containers_failed_total counter\n")
+    out.push("bloodtower_containers_failed_total ${st.total_failed}\n")
+    out.push("# HELP bloodtower_containers_rolled_back_total Total containers rolled back across cycles.\n")
+    out.push("# TYPE bloodtower_containers_rolled_back_total counter\n")
+    out.push("bloodtower_containers_rolled_back_total ${st.total_rolled_back}\n")
+    out.push("# HELP bloodtower_watchdog_restarts_total Total watchdog auto-heal restarts.\n")
+    out.push("# TYPE bloodtower_watchdog_restarts_total counter\n")
+    out.push("bloodtower_watchdog_restarts_total ${st.watchdog_restarts_total}\n")
+    out.push("# HELP bloodtower_delayed_rollbacks_total Total delayed soak rollbacks.\n")
+    out.push("# TYPE bloodtower_delayed_rollbacks_total counter\n")
+    out.push("bloodtower_delayed_rollbacks_total ${st.delayed_rollbacks_total}\n")
+    out.push("# HELP bloodtower_active_soaks Active post-update soak records.\n")
+    out.push("# TYPE bloodtower_active_soaks gauge\n")
+    out.push("bloodtower_active_soaks ${st.active_soaks}\n")
+    out.push("# HELP bloodtower_escalations_sent_total Total escalation webhooks sent.\n")
+    out.push("# TYPE bloodtower_escalations_sent_total counter\n")
+    out.push("bloodtower_escalations_sent_total ${st.escalations_sent}\n")
+    out.push("# HELP watchtower_scans_total Watchtower-compatible total scan cycles.\n")
+    out.push("# TYPE watchtower_scans_total counter\n")
+    out.push("watchtower_scans_total ${st.scans_total}\n")
+    out.push("# HELP watchtower_containers_scanned Watchtower-compatible containers scanned in last run.\n")
+    out.push("# TYPE watchtower_containers_scanned gauge\n")
+    out.push("watchtower_containers_scanned ${wt_scanned}\n")
+    out.push("# HELP watchtower_containers_updated Watchtower-compatible containers updated in last run.\n")
+    out.push("# TYPE watchtower_containers_updated gauge\n")
+    out.push("watchtower_containers_updated ${wt_updated}\n")
+    out.push("# HELP watchtower_containers_failed Watchtower-compatible containers failed in last run.\n")
+    out.push("# TYPE watchtower_containers_failed gauge\n")
+    out.push("watchtower_containers_failed ${wt_failed}\n")
+    out.push("# HELP watchtower_containers_skipped Watchtower-compatible containers skipped in last run.\n")
+    out.push("# TYPE watchtower_containers_skipped gauge\n")
+    out.push("watchtower_containers_skipped ${wt_skipped}\n")
+    out
 }
 
 pub fn render_status_json(st: bloodtower.runner.TowerRuntimeState, now_s: i64) -> str {
@@ -573,7 +740,7 @@ const DASHBOARD_HTML: str = r##"<!doctype html>
           <rect x="24" y="43" width="3" height="5" fill="#0e1014"/>
           <rect x="37" y="43" width="3" height="5" fill="#0e1014"/>
         </svg>
-        BloodTower <span id="ver" class="badge">v0.2.0</span> <span id="sock" class="badge">connecting...</span> <span id="esc" class="badge">escalation —</span>
+        BloodTower <span id="ver" class="badge">v0.3.0</span> <span id="sock" class="badge">connecting...</span> <span id="esc" class="badge">escalation —</span>
       </h1>
       <div class="tagline">Updates your Docker containers. Rolls back the ones that break.</div>
     </div>

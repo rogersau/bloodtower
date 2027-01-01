@@ -145,12 +145,14 @@ needs { std.sys.Host, std.tasks.Tasks, http.Client } {
             let broker = log_broker.share()
             defer std.sync.Shared.release_mutex(move broker)
             let db_for_web = cfg.db_path.clone()
+            let api_tok = cfg.http_api_token.clone()
+            let metrics_en = cfg.http_api_metrics
             let opts = http.ServeOptions {
                 addr: http.ANY_ADDR,
                 tick_ms: .Some(500),
                 drain_ms: 1500,
             }
-            provide { bloodtower.web.TowerApp(s, db_for_web, sink, broker) } {
+            provide { bloodtower.web.TowerAppWithAuth(s, db_for_web, sink, broker, api_tok, metrics_en) } {
                 try {
                     http.serve_on(listener, opts) { _ms =>
                         if stop_requested(st) { http.TickAction.Stop } else { http.TickAction.Continue }
@@ -340,6 +342,11 @@ priv fn handle_command(
                 st.last_run = .Some(res.run.clone())
                 st.last_error = res.run.error.clone()
                 st.active_soaks = active
+                st.scans_total += 1
+                st.total_scanned += res.run.scanned
+                st.total_updated += res.run.updated
+                st.total_failed += res.run.failed
+                st.total_rolled_back += res.run.rolled_back
             }
         }
         bloodtower.web.DaemonCommand.RestartContainer { id } => {
@@ -449,6 +456,11 @@ priv fn execute_cycle_and_record(
         st.managed = res.true_managed.clone()
         st.last_error = res.run.error.clone()
         st.active_soaks = active
+        st.scans_total += 1
+        st.total_scanned += res.run.scanned
+        st.total_updated += res.run.updated
+        st.total_failed += res.run.failed
+        st.total_rolled_back += res.run.rolled_back
     }
 }
 

@@ -33,6 +33,11 @@ pub struct TowerRuntimeState {
     pub escalations_sent: u64 = 0,
     pub active_soaks: u64 = 0,
     pub escalation_configured: bool = false,
+    pub scans_total: u64 = 0,
+    pub total_scanned: u64 = 0,
+    pub total_updated: u64 = 0,
+    pub total_failed: u64 = 0,
+    pub total_rolled_back: u64 = 0,
 }
 
 /// Result of executing one full update cycle.
@@ -104,7 +109,7 @@ pub fn execute_cycle(
     self_id_hint: str,
     health_poll_ms: u64,
 ) -> CycleResult
-needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
     execute_cycle_full(
         cfg,
         client,
@@ -126,7 +131,7 @@ pub fn execute_cycle_full<D: std.Show + ?Discard>(
     health_poll_ms: u64,
     defer_cleanup_for_soak: D,
 ) -> CycleResult
-needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
     let started_at = now_unix_secs()
     let effective_dry_run = cfg.monitor_only || override_dry_run
     let soak_defer = std.text.show(defer_cleanup_for_soak) == "true"
@@ -290,6 +295,192 @@ needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
     }
 }
 
+priv fn read_text_best_effort(path: str) -> Option<str> needs { std.sys.Fs } {
+    if path.trim().is_empty() {
+        return .None
+    }
+    let text: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None,
+    }
+    text
+}
+
+priv fn resolve_registry_auth_impl(
+    cfg: bloodtower_core.config.TowerConfig,
+    image_ref: str,
+    home_dir: Option<str>,
+) -> Option<str> needs { std.sys.Fs } {
+    let found: Option<str> = .None
+    let cfg_path = cfg.docker_config_path.trim()
+    if !cfg_path.is_empty() {
+        if read_text_best_effort(cfg_path) is .Some(raw_json) {
+            found = bloodtower_core.docker_api.parse_docker_config_auth(raw_json, image_ref)
+        }
+    }
+    if found is .None {
+        if home_dir is .Some(home_raw) {
+            let home = home_raw.trim()
+            if !home.is_empty() {
+                let home_path = std.path.join(home, ".docker/config.json")
+                if home_path != cfg_path {
+                    if read_text_best_effort(home_path) is .Some(raw_json2) {
+                        found = bloodtower_core.docker_api.parse_docker_config_auth(raw_json2, image_ref)
+                    }
+                }
+            }
+        }
+    }
+    if found is .Some(auth) {
+        if !auth.is_empty() {
+            return .Some(auth)
+        }
+    }
+    if cfg.repo_user is .Some(user) && cfg.repo_pass is .Some(pass) {
+        if !user.is_empty() && !pass.is_empty() {
+            let host = bloodtower_core.docker_api.registry_host_of_image(image_ref)
+            return .Some(bloodtower_core.docker_api.encode_registry_auth_header(user, pass, host))
+        }
+    }
+    .None
+}
+
+/// Resolve Docker registry auth for `image_ref` from Docker config files or `REPO_USER`/`REPO_PASS`.
+pub fn resolve_registry_auth(
+    cfg: bloodtower_core.config.TowerConfig,
+    image_ref: str,
+) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    resolve_registry_auth_impl(cfg, image_ref, std.sys.Env.var("HOME"))
+}
+
+priv fn env_entry_home(raw: [u8], start: u64, end: u64) -> Option<str> {
+    if end <= start || end - start <= 5u64 {
+        return .None
+    }
+    if raw[start] != 'H' || raw[start + 1] != 'O' || raw[start + 2] != 'M' || raw[start + 3] != 'E' || raw[start + 4] != '=' {
+        return .None
+    }
+    let val_raw = raw[(start + 5)..end]
+    let val_opt: Option<str> = try {
+        .Some(std.text.from_utf8_slice(val_raw)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    val_opt
+}
+
+/// Best-effort HOME lookup from `/proc/self/environ` (used when `std.sys.Env` is unavailable).
+priv fn env_home_from_proc() -> Option<str> needs { std.sys.Fs } {
+    let raw_opt: Option<Vec<u8>> = try {
+        .Some(std.sys.Fs.read("/proc/self/environ")?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(raw) = raw_opt else { return .None }
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < raw.len() {
+        if raw[i] == 0u8 {
+            if env_entry_home(raw, start, i) is .Some(home) {
+                return .Some(home)
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < raw.len() {
+        if env_entry_home(raw, start, raw.len()) is .Some(home) {
+            return .Some(home)
+        }
+    }
+    .None
+}
+
+priv fn resolve_registry_auth_for_execution(
+    cfg: bloodtower_core.config.TowerConfig,
+    image_ref: str,
+) -> Option<str> needs { std.sys.Fs } {
+    resolve_registry_auth_impl(cfg, image_ref, env_home_from_proc())
+}
+
+@derive(Copy, Eq, Show)
+priv enum HookKind {
+    PreCheck,
+    PreUpdate,
+    PostUpdate,
+    PostCheck,
+}
+
+priv fn hook_kind_label(kind: HookKind) -> str {
+    match kind {
+        HookKind.PreCheck => "pre-check",
+        HookKind.PreUpdate => "pre-update",
+        HookKind.PostUpdate => "post-update",
+        HookKind.PostCheck => "post-check",
+    }
+}
+
+priv fn exec_hook_logged(
+    client: bloodtower.docker_unix.DockerClient,
+    container_id: str,
+    cmd: str,
+    kind: HookKind,
+    container_name: str,
+) -> Result<(i64, str), str>
+needs { std.sys.Unix, std.sys.Net, std.sys.Stdio } {
+    let hook_name = hook_kind_label(kind)
+    match client.exec_in_container(container_id, cmd) {
+        .Ok((code, output)) => {
+            let trimmed_out = output.trim()
+            if code != 0 {
+                std.sys.Stdio.eprintln(
+                    "bloodtower: [${container_name}] ${hook_name} hook exited ${code}: ${trimmed_out}",
+                )
+            } else if !trimmed_out.is_empty() {
+                std.sys.Stdio.eprintln(
+                    "bloodtower: [${container_name}] ${hook_name} hook output: ${trimmed_out}",
+                )
+            }
+            .Ok((code, output))
+        }
+        .Err(err) => {
+            std.sys.Stdio.eprintln("bloodtower: [${container_name}] ${hook_name} hook error: ${err}")
+            .Err(err)
+        }
+    }
+}
+
+priv fn run_post_check_if_configured(
+    cfg: bloodtower_core.config.TowerConfig,
+    client: bloodtower.docker_unix.DockerClient,
+    post_check_cmd: Option<str>,
+    old_id: str,
+    new_id: str,
+    was_running: bool,
+    container_name: str,
+) needs { std.sys.Unix, std.sys.Net, std.sys.Stdio } {
+    if !cfg.lifecycle_hooks || !was_running {
+        return
+    }
+    if post_check_cmd is .Some(cmd) {
+        let target = ""
+        if !new_id.is_empty() {
+            target = new_id
+        } else if !old_id.is_empty() {
+            let insp_res = try client.inspect_container_raw(old_id)
+            if insp_res is .Ok((_, info)) {
+                if info.running {
+                    target = old_id
+                }
+            }
+        }
+        if !target.is_empty() {
+            let _ = exec_hook_logged(client, target, cmd, HookKind.PostCheck, container_name)
+        }
+    }
+}
+
 priv fn update_single_container(
     cfg: bloodtower_core.config.TowerConfig,
     client: bloodtower.docker_unix.DockerClient,
@@ -299,7 +490,7 @@ priv fn update_single_container(
     health_poll_ms: u64,
     defer_soak: bool,
 ) -> UpdateExecution
-needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
     let norm_name = bloodtower_core.normalize_container_name(c.name)
     let ts = now_unix_secs()
 
@@ -331,6 +522,19 @@ needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
         inspect_info.image_id.clone()
     }
 
+    // Lifecycle pre-check hook runs before checking/pulling the image.
+    if cfg.lifecycle_hooks && inspect_info.running {
+        if pol.pre_check_cmd is .Some(cmd) {
+            let _ = exec_hook_logged(
+                client,
+                inspect_info.id,
+                cmd,
+                HookKind.PreCheck,
+                norm_name,
+            )
+        }
+    }
+
     // Detect locally-built images (no RepoDigests in Docker daemon) so checking all host
     // containers skips local-only images (e.g. `bitblood:local`, `bloodvpn:local`) cleanly
     // instead of failing on remote registry pull attempts.
@@ -339,6 +543,15 @@ needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
         if (try client.inspect_image(old_image_id)) is .Ok(cur_img) {
             if cur_img.repo_digests.is_empty() {
                 std.sys.Stdio.eprintln("bloodtower: [${norm_name}] skipped — local-only image (no registry digest)")
+                run_post_check_if_configured(
+                    cfg,
+                    client,
+                    pol.post_check_cmd,
+                    inspect_info.id,
+                    "",
+                    inspect_info.running,
+                    norm_name,
+                )
                 return only_event(bloodtower.history.ContainerEventRecord {
                     timestamp: now_unix_secs(),
                     container_name: norm_name,
@@ -359,6 +572,15 @@ needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
     let recreate_payload = match recreate_payload_res {
         .Ok(p) => p,
         .Err(err) => {
+            run_post_check_if_configured(
+                cfg,
+                client,
+                pol.post_check_cmd,
+                inspect_info.id,
+                "",
+                inspect_info.running,
+                norm_name,
+            )
             return only_event(bloodtower.history.ContainerEventRecord {
                 timestamp: ts,
                 container_name: norm_name,
@@ -403,7 +625,8 @@ needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
         guard += 1
         match eff {
             bloodtower_core.updater.UpdateEffect.PullImage { image_ref: ref_to_pull } => {
-                let ev = match (try client.pull_image(ref_to_pull)) {
+                let registry_auth = resolve_registry_auth_for_execution(cfg, ref_to_pull)
+                let ev = match (try client.pull_image_with_auth(ref_to_pull, registry_auth)) {
                     .Ok(()) => bloodtower_core.updater.UpdateEvent.PullOk,
                     .Err(err) => bloodtower_core.updater.UpdateEvent.PullErr { reason: err.describe() },
                 }
@@ -420,6 +643,86 @@ needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
                 eff = mach.step(ev)
             }
             bloodtower_core.updater.UpdateEffect.StopOld { id, signal, timeout_secs } => {
+                if cfg.lifecycle_hooks && inspect_info.running && !monitor_only {
+                    if pol.pre_update_cmd is .Some(cmd) {
+                        match exec_hook_logged(
+                            client,
+                            inspect_info.id,
+                            cmd,
+                            HookKind.PreUpdate,
+                            norm_name,
+                        ) {
+                            .Ok((code, output)) => {
+                                if code == 75 {
+                                    run_post_check_if_configured(
+                                        cfg,
+                                        client,
+                                        pol.post_check_cmd,
+                                        inspect_info.id,
+                                        "",
+                                        inspect_info.running,
+                                        norm_name,
+                                    )
+                                    return only_event(bloodtower.history.ContainerEventRecord {
+                                        timestamp: now_unix_secs(),
+                                        container_name: norm_name,
+                                        container_id: bloodtower_core.short_id(inspect_info.id),
+                                        image: image_ref,
+                                        old_digest: bloodtower_core.short_id(old_image_id),
+                                        new_digest: bloodtower_core.short_id(mach.new_image_id),
+                                        outcome: "skipped",
+                                        detail: "pre-update hook requested skip (exit 75)",
+                                    })
+                                }
+                                if code != 0 {
+                                    std.sys.Stdio.eprintln(
+                                        "bloodtower: [${norm_name}] pre-update hook aborted update (exit ${code}): ${output.trim()}",
+                                    )
+                                    run_post_check_if_configured(
+                                        cfg,
+                                        client,
+                                        pol.post_check_cmd,
+                                        inspect_info.id,
+                                        "",
+                                        inspect_info.running,
+                                        norm_name,
+                                    )
+                                    return only_event(bloodtower.history.ContainerEventRecord {
+                                        timestamp: now_unix_secs(),
+                                        container_name: norm_name,
+                                        container_id: bloodtower_core.short_id(inspect_info.id),
+                                        image: image_ref,
+                                        old_digest: bloodtower_core.short_id(old_image_id),
+                                        new_digest: bloodtower_core.short_id(mach.new_image_id),
+                                        outcome: "failed",
+                                        detail: "pre-update hook failed (exit ${code})",
+                                    })
+                                }
+                            }
+                            .Err(err) => {
+                                run_post_check_if_configured(
+                                    cfg,
+                                    client,
+                                    pol.post_check_cmd,
+                                    inspect_info.id,
+                                    "",
+                                    inspect_info.running,
+                                    norm_name,
+                                )
+                                return only_event(bloodtower.history.ContainerEventRecord {
+                                    timestamp: now_unix_secs(),
+                                    container_name: norm_name,
+                                    container_id: bloodtower_core.short_id(inspect_info.id),
+                                    image: image_ref,
+                                    old_digest: bloodtower_core.short_id(old_image_id),
+                                    new_digest: bloodtower_core.short_id(mach.new_image_id),
+                                    outcome: "failed",
+                                    detail: "pre-update hook failed (exec error: ${err})",
+                                })
+                            }
+                        }
+                    }
+                }
                 let ev = match (try client.stop_container(id, timeout_secs, signal)) {
                     .Ok(()) => bloodtower_core.updater.UpdateEvent.StopOk,
                     .Err(err) => bloodtower_core.updater.UpdateEvent.StopErr { reason: err.describe() },
@@ -467,13 +770,26 @@ needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
             }
             bloodtower_core.updater.UpdateEffect.VerifyNew { id, timeout_secs } => {
                 let ev = match client.verify_container_healthy(id, timeout_secs, health_poll_ms) {
-                    .Ok(()) => bloodtower_core.updater.UpdateEvent.VerifyHealthy,
+                    .Ok(()) => {
+                        if cfg.lifecycle_hooks && inspect_info.running && !monitor_only {
+                            if pol.post_update_cmd is .Some(cmd) {
+                                let _ = exec_hook_logged(
+                                    client,
+                                    id,
+                                    cmd,
+                                    HookKind.PostUpdate,
+                                    norm_name,
+                                )
+                            }
+                        }
+                        bloodtower_core.updater.UpdateEvent.VerifyHealthy
+                    }
                     .Err(reason) => bloodtower_core.updater.UpdateEvent.VerifyUnhealthy { reason },
                 }
                 eff = mach.step(ev)
             }
             bloodtower_core.updater.UpdateEffect.RemoveOld { id } => {
-                let ev = match (try client.remove_container(id, true)) {
+                let ev = match (try client.remove_container_with_volumes(id, true, cfg.remove_volumes)) {
                     .Ok(()) => bloodtower_core.updater.UpdateEvent.RemoveOldOk,
                     .Err(err) => bloodtower_core.updater.UpdateEvent.RemoveOldErr { reason: err.describe() },
                 }
@@ -563,12 +879,23 @@ needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
                     outcome: outcome_str.clone(),
                     detail,
                 }
-                if outcome_str == "updated" {
+                let was_updated = outcome_str == "updated"
+                let new_container_id = if was_updated { mach.new_container_id.clone() } else { "" }
+                run_post_check_if_configured(
+                    cfg,
+                    client,
+                    pol.post_check_cmd,
+                    inspect_info.id,
+                    new_container_id,
+                    inspect_info.running,
+                    norm_name,
+                )
+                if was_updated {
                     return UpdateExecution {
                         event: ev,
                         soak,
                         updated_from_id: inspect_info.id.clone(),
-                        updated_to_id: mach.new_container_id.clone(),
+                        updated_to_id: new_container_id,
                         updated_name: norm_name.clone(),
                     }
                 }
@@ -1288,7 +1615,7 @@ pub fn update_single_by_name(
     self_id_hint: str,
     health_poll_ms: u64,
 ) -> CycleResult
-needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
     let scoped = cfg.clone()
     scoped.target_containers = [bloodtower_core.normalize_container_name(container_name)]
     execute_cycle_full(

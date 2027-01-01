@@ -65,6 +65,16 @@ pub struct ExtraNetworkAttachment {
 
 /// Build a raw HTTP/1.1 request for the Docker Engine socket (`Connection: close`).
 pub fn build_http_request(method: str, path: str, body: str) -> Vec<u8> {
+    build_http_request_with_headers(method, path, [], body)
+}
+
+/// Build a raw HTTP/1.1 request with additional headers (for example `X-Registry-Auth`).
+pub fn build_http_request_with_headers(
+    method: str,
+    path: str,
+    extra_headers: [(str, str)],
+    body: str,
+) -> Vec<u8> {
     let buf = std.bytes.Bytes.with_capacity(160 + path.len() + body.len())
     buf.push_str(method)
     buf.push_str(" ")
@@ -75,6 +85,12 @@ pub fn build_http_request(method: str, path: str, body: str) -> Vec<u8> {
     buf.push_str(bloodtower_core.VERSION)
     buf.push_str("\r\n")
     buf.push_str("Accept: application/json\r\n")
+    for i in 0..extra_headers.len() {
+        buf.push_str(extra_headers[i].0)
+        buf.push_str(": ")
+        buf.push_str(extra_headers[i].1)
+        buf.push_str("\r\n")
+    }
     if !body.is_empty() {
         buf.push_str("Content-Type: application/json\r\n")
         buf.push_str("Content-Length: ")
@@ -287,8 +303,48 @@ pub fn container_logs_path(id: str, tail: u64) -> str {
 }
 
 pub fn remove_container_path(id: str, force: bool) -> str {
-    let f = if force { "1" } else { "0" }
+    remove_container_path_with_volumes(id, force, false)
+}
+
+pub trait FlagValue {
+    fn flag_value(f: Self) -> bool
+}
+
+impl FlagValue for bool {
+    fn flag_value(f: bool) -> bool { f }
+}
+
+pub fn remove_container_path_with_volumes<F: FlagValue, V: FlagValue>(
+    id: str,
+    force: F,
+    remove_volumes: V,
+) -> str {
+    let f = if force.flag_value() { "1" } else { "0" }
+    if remove_volumes.flag_value() {
+        return "/containers/${url_encode(id)}?force=${f}&v=1"
+    }
     "/containers/${url_encode(id)}?force=${f}"
+}
+
+pub fn exec_create_path(id: str) -> str {
+    "/containers/${url_encode(id)}/exec"
+}
+
+pub fn build_exec_create_payload(cmd: str) -> str {
+    let escaped = bloodtower_core.json_escape(cmd)
+    "{\"AttachStdout\":true,\"AttachStderr\":true,\"Cmd\":[\"/bin/sh\",\"-c\",\"${escaped}\"]}"
+}
+
+pub fn exec_start_path(exec_id: str) -> str {
+    "/exec/${url_encode(exec_id)}/start"
+}
+
+pub fn exec_start_payload() -> str {
+    "{\"Detach\":false,\"Tty\":false}"
+}
+
+pub fn exec_inspect_path(exec_id: str) -> str {
+    "/exec/${url_encode(exec_id)}/json"
 }
 
 pub fn remove_image_path(image_id: str) -> str {
@@ -348,6 +404,148 @@ pub fn parse_image_ref(raw: str) -> ImageRef {
         tag: "latest",
         digest: .None,
     }
+}
+
+/// Extract the registry host from an image reference. Returns Docker Hub's canonical
+/// auth server URL when the first path segment is not an explicit registry host.
+pub fn registry_host_of_image(image_ref: str) -> str {
+    let s = image_ref.trim()
+    let slash_res = try s.find("/")
+    if slash_res is .Ok(slash) {
+        let first_view: view str = s[0..slash]
+        let first = first_view.to_owned()
+        let lower = std.text.ascii_lower_str(first.clone())
+        if lower.contains(".") || lower.contains(":") || lower == "localhost" {
+            return first
+        }
+    }
+    "https://index.docker.io/v1/"
+}
+
+/// Build the base64-encoded JSON value for a Docker `X-Registry-Auth` header.
+pub fn encode_registry_auth_header(username: str, password: str, server_address: str) -> str {
+    let user_esc = bloodtower_core.json_escape(username)
+    let pass_esc = bloodtower_core.json_escape(password)
+    let server_esc = bloodtower_core.json_escape(server_address)
+    let json = "{\"username\":\"${user_esc}\",\"password\":\"${pass_esc}\",\"serveraddress\":\"${server_esc}\"}"
+    std.enc.base64_str(std.bytes.of_str(json), std.enc.Base64.Standard)
+}
+
+/// Parse a Docker `config.json` and resolve credentials for `image_ref`.
+/// Supports base64 `"auth"` entries as well as direct `"username"`/`"password"` fields.
+pub fn parse_docker_config_auth(config_json: str, image_ref: str) -> Option<str> {
+    let wanted = normalize_registry_host(registry_host_of_image(image_ref))
+    let bytes = std.bytes.of_str(config_json)
+    let root = std.json.Cursor.new(bytes)
+    let found: Option<str> = try {
+        let .Some(auths_c) = root.opt_field("auths")? else { return .None }
+        if auths_c.kind()? != std.json.Kind.Object {
+            return .None
+        }
+        let result: Option<str> = .None
+        while auths_c.next_field()? is .Some(f) {
+            let matched_key = f.key_str()?
+            if normalize_registry_host(matched_key.clone()) == wanted {
+                if result is .None {
+                    result = parse_auth_entry(f.value, matched_key)
+                }
+            }
+        }
+        result
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    found
+}
+
+priv fn parse_auth_entry(entry: std.json.Cursor, matched_key: str) -> Option<str> {
+    let auth_opt: Option<str> = try {
+        entry.opt_str("auth")?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    if auth_opt is .Some(auth_raw) {
+        let trimmed = auth_raw.trim()
+        if !trimmed.is_empty() {
+            let decoded_opt: Option<str> = try {
+                let decoded_bytes = std.enc.base64_decode_vec(
+                    std.bytes.of_str(trimmed),
+                    std.enc.Base64.Standard,
+                )?
+                .Some(std.text.from_utf8(decoded_bytes)?)
+            } catch {
+                std.Malformed { .. } => .None,
+            }
+            if decoded_opt is .Some(decoded) {
+                let parts = decoded.splitn(":", 2)
+                if parts.len() == 2 {
+                    return .Some(encode_registry_auth_header(
+                        parts[0].clone(),
+                        parts[1].clone(),
+                        matched_key,
+                    ))
+                }
+            }
+        }
+    }
+    let user_opt: Option<str> = try {
+        entry.opt_str("username")?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let pass_opt: Option<str> = try {
+        entry.opt_str("password")?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    match (user_opt, pass_opt) {
+        (.Some(user), .Some(pass)) => {
+            if !user.is_empty() {
+                return .Some(encode_registry_auth_header(user, pass, matched_key))
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+priv fn normalize_registry_host(raw: str) -> str {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    let stripped = if lower.starts_with("https://") {
+        let tail: view str = lower[8..]
+        tail.to_owned()
+    } else if lower.starts_with("http://") {
+        let tail: view str = lower[7..]
+        tail.to_owned()
+    } else {
+        lower
+    }
+    let trimmed = trim_trailing_slashes(stripped)
+    let no_v1 = if trimmed.ends_with("/v1") {
+        let end = trimmed.len() - 3
+        let head: view str = trimmed[0..end]
+        trim_trailing_slashes(head.to_owned())
+    } else {
+        trimmed
+    }
+    if no_v1 == "docker.io" || no_v1 == "registry-1.docker.io" || no_v1 == "registry.hub.docker.com" {
+        return "index.docker.io"
+    }
+    no_v1
+}
+
+priv fn trim_trailing_slashes(s: str) -> str {
+    let end = s.len()
+    let stop = end
+    while stop > 0 {
+        if s.byte(stop - 1) != '/' { break }
+        stop -= 1
+    }
+    if stop == end {
+        return s.clone()
+    }
+    let head: view str = s[0..stop]
+    head.to_owned()
 }
 
 /// Determine whether a newly pulled image represents a newer image than the running container's image.
@@ -550,6 +748,36 @@ pub fn parse_create_container_id(json_str: str) -> str fails { DockerApiError } 
         fail DockerApiError.MissingField { field: "Id" }
     }
     id
+}
+
+/// Parse `POST /containers/{id}/exec` response JSON to extract the exec instance `Id`.
+pub fn parse_exec_id(json_str: str) -> str fails { DockerApiError } {
+    let bytes = std.bytes.of_str(json_str)
+    let cur = std.json.Cursor.new(bytes)
+    let id = try {
+        cur.str_or("Id", "")?
+    } catch {
+        err => fail DockerApiError.MalformedJson { msg: err.format() },
+    }
+    if id.is_empty() {
+        fail DockerApiError.MissingField { field: "Id" }
+    }
+    id
+}
+
+/// Parse `GET /exec/{id}/json` response JSON to extract `ExitCode`.
+pub fn parse_exec_exit_code(json_str: str) -> i64 fails { DockerApiError } {
+    let bytes = std.bytes.of_str(json_str)
+    let cur = std.json.Cursor.new(bytes)
+    let code = try {
+        cur.opt_i64("ExitCode")?
+    } catch {
+        err => fail DockerApiError.MalformedJson { msg: err.format() },
+    }
+    let .Some(exit_code) = code else {
+        fail DockerApiError.MissingField { field: "ExitCode" }
+    }
+    exit_code
 }
 
 // ---------------------------------------------------------------------------

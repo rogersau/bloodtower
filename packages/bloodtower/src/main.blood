@@ -28,6 +28,13 @@ pub struct CliArgs {
     pub max_restarts: Option<u64> = .None,
     pub escalation_webhook_url: Option<str> = .None,
     pub escalation_secret: Option<str> = .None,
+    pub no_pull: bool = false,
+    pub no_restart: bool = false,
+    pub remove_volumes: bool = false,
+    pub lifecycle_hooks: bool = false,
+    pub api_token: Option<str> = .None,
+    pub no_metrics: bool = false,
+    pub docker_config_path: Option<str> = .None,
     pub targets: Vec<str> = [],
 }
 
@@ -123,6 +130,43 @@ pub fn parse_cli_args(args: [str]) -> CliArgs fails { CliError } {
             i += 2
             continue
         }
+        if arg == "--no-pull" {
+            out.no_pull = true
+            i += 1
+            continue
+        }
+        if arg == "--no-restart" {
+            out.no_restart = true
+            i += 1
+            continue
+        }
+        if arg == "--remove-volumes" {
+            out.remove_volumes = true
+            i += 1
+            continue
+        }
+        if arg == "--lifecycle-hooks" {
+            out.lifecycle_hooks = true
+            i += 1
+            continue
+        }
+        if arg == "--no-metrics" {
+            out.no_metrics = true
+            i += 1
+            continue
+        }
+        if arg == "--api-token" {
+            let v = next_val(args, i, arg)?
+            out.api_token = .Some(v)
+            i += 2
+            continue
+        }
+        if arg == "--docker-config" {
+            let v = next_val(args, i, arg)?
+            out.docker_config_path = .Some(bloodtower_core.config.normalize_docker_config_path(v))
+            i += 2
+            continue
+        }
         if arg == "--no-autoheal" {
             out.no_autoheal = true
             i += 1
@@ -205,6 +249,13 @@ pub fn apply_cli_overrides(mut cfg: bloodtower_core.config.TowerConfig, cli: Cli
     if cli.max_restarts is .Some(v) { cfg.max_restarts = v }
     if cli.escalation_webhook_url is .Some(v) { cfg.escalation_webhook_url = .Some(v.clone()) }
     if cli.escalation_secret is .Some(v) { cfg.escalation_secret = .Some(v.clone()) }
+    if cli.no_pull { cfg.no_pull = true }
+    if cli.no_restart { cfg.no_restart = true }
+    if cli.remove_volumes { cfg.remove_volumes = true }
+    if cli.lifecycle_hooks { cfg.lifecycle_hooks = true }
+    if cli.api_token is .Some(v) { cfg.http_api_token = .Some(v.clone()) }
+    if cli.no_metrics { cfg.http_api_metrics = false }
+    if cli.docker_config_path is .Some(v) { cfg.docker_config_path = v.clone() }
     if !cli.targets.is_empty() { cfg.target_containers = cli.targets.clone() }
 }
 
@@ -274,6 +325,32 @@ priv fn collect_env_map() -> Map<str, str> needs { std.sys.Env } {
     ]
     for i in 0..recovery_keys.len() {
         let k = recovery_keys[i]
+        if std.sys.Env.var(k) is .Some(v) {
+            m.insert(k.clone(), move v)
+        }
+    }
+    let v03_keys: [str; 18] = [
+        "WATCHTOWER_NO_PULL",
+        "BLOODTOWER_NO_PULL",
+        "WATCHTOWER_NO_RESTART",
+        "BLOODTOWER_NO_RESTART",
+        "WATCHTOWER_REMOVE_VOLUMES",
+        "BLOODTOWER_REMOVE_VOLUMES",
+        "WATCHTOWER_LIFECYCLE_HOOKS",
+        "BLOODTOWER_LIFECYCLE_HOOKS",
+        "WATCHTOWER_HTTP_API_TOKEN",
+        "BLOODTOWER_API_TOKEN",
+        "WATCHTOWER_HTTP_API_METRICS",
+        "BLOODTOWER_METRICS",
+        "DOCKER_CONFIG",
+        "BLOODTOWER_DOCKER_CONFIG",
+        "REPO_USER",
+        "BLOODTOWER_REPO_USER",
+        "REPO_PASS",
+        "BLOODTOWER_REPO_PASS",
+    ]
+    for i in 0..v03_keys.len() {
+        let k = v03_keys[i]
         if std.sys.Env.var(k) is .Some(v) {
             m.insert(k.clone(), move v)
         }
@@ -382,7 +459,14 @@ Options:
   --cleanup, -c           Remove old images after updating
   --include-stopped, -S   Include stopped containers
   --revive-stopped        Start stopped containers after updating them
-  --webhook URL           Optional generic JSON or Discord webhook URL
+  --webhook URL           Optional generic JSON, Discord, Slack, Telegram, ntfy, or Gotify webhook URL
+  --no-pull               Do not pull new images before updating containers
+  --no-restart            Do not restart containers after updating
+  --remove-volumes        Remove container volumes on update
+  --lifecycle-hooks       Run pre/post-check and pre/post-update lifecycle hooks
+  --api-token TOKEN       Require Bearer token for POST /api/* and /v1/update, and for /v1/metrics
+  --no-metrics            Disable Prometheus /v1/metrics and /metrics endpoints
+  --docker-config PATH    Docker config.json path or directory for registry auth (default: /config.json)
   --no-autoheal           Disable watchdog auto-heal restarts
   --watchdog-interval S   Watchdog health check interval (default: 30s)
   --soak-secs S           Post-update soak window before old-image cleanup / delayed rollback (default: 900, 0 disables)
@@ -396,13 +480,19 @@ Watchtower Environment Compatibility:
   TZ, DOCKER_HOST, WATCHTOWER_SCHEDULE, WATCHTOWER_POLL_INTERVAL,
   WATCHTOWER_LABEL_ENABLE, WATCHTOWER_MONITOR_ONLY, WATCHTOWER_CLEANUP,
   WATCHTOWER_INCLUDE_STOPPED, WATCHTOWER_REVIVE_STOPPED, WATCHTOWER_TIMEOUT,
-  WATCHTOWER_SCOPE, WATCHTOWER_RUN_ONCE, WATCHTOWER_NOTIFICATION_URL
+  WATCHTOWER_SCOPE, WATCHTOWER_RUN_ONCE, WATCHTOWER_NOTIFICATION_URL,
+  WATCHTOWER_NO_PULL, WATCHTOWER_NO_RESTART, WATCHTOWER_REMOVE_VOLUMES,
+  WATCHTOWER_LIFECYCLE_HOOKS, WATCHTOWER_HTTP_API_TOKEN,
+  WATCHTOWER_HTTP_API_METRICS, DOCKER_CONFIG, REPO_USER, REPO_PASS
 
-BloodTower v0.2.0 Recovery & Escalation Environment Variables:
+BloodTower v0.3.0 Recovery, Escalation & Daemon Parity Environment Variables:
   BLOODTOWER_AUTOHEAL (true/false), BLOODTOWER_WATCHDOG_INTERVAL,
   BLOODTOWER_MAX_RESTARTS, BLOODTOWER_RESTART_WINDOW,
   BLOODTOWER_SOAK_SECONDS, BLOODTOWER_ESCALATION_WEBHOOK_URL,
-  BLOODTOWER_ESCALATION_SECRET
+  BLOODTOWER_ESCALATION_SECRET, BLOODTOWER_NO_PULL, BLOODTOWER_NO_RESTART,
+  BLOODTOWER_REMOVE_VOLUMES, BLOODTOWER_LIFECYCLE_HOOKS, BLOODTOWER_API_TOKEN,
+  BLOODTOWER_METRICS, BLOODTOWER_DOCKER_CONFIG, BLOODTOWER_REPO_USER,
+  BLOODTOWER_REPO_PASS
 """
     try {
         std.sys.Stdio.write_out(help)?

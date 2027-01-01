@@ -31,6 +31,15 @@ pub struct TowerConfig {
     pub soak_secs: u64 = 900,
     pub escalation_webhook_url: Option<str> = .None,
     pub escalation_secret: Option<str> = .None,
+    pub no_pull: bool = false,
+    pub no_restart: bool = false,
+    pub remove_volumes: bool = false,
+    pub lifecycle_hooks: bool = false,
+    pub http_api_token: Option<str> = .None,
+    pub http_api_metrics: bool = true,
+    pub docker_config_path: str = "/config.json",
+    pub repo_user: Option<str> = .None,
+    pub repo_pass: Option<str> = .None,
 }
 
 /// Summary of a Docker container used for filtering and dependency ordering.
@@ -61,6 +70,10 @@ pub struct ContainerPolicy {
     pub stop_signal: Option<str> = .None,
     pub no_pull: bool = false,
     pub no_restart: bool = false,
+    pub pre_check_cmd: Option<str> = .None,
+    pub pre_update_cmd: Option<str> = .None,
+    pub post_update_cmd: Option<str> = .None,
+    pub post_check_cmd: Option<str> = .None,
 }
 
 /// Parse a `TowerConfig` from an environment key-value map.
@@ -179,7 +192,47 @@ pub fn config_from_env(env: Map<str, str>) -> TowerConfig {
         cfg.escalation_secret = .Some(secret)
     }
 
+    // Watchtower-compatible pull/restart/volume/lifecycle/API/registry settings.
+    if lookup_bool_pair(env, "BLOODTOWER_NO_PULL", "WATCHTOWER_NO_PULL") is .Some(v) {
+        cfg.no_pull = v
+    }
+    if lookup_bool_pair(env, "BLOODTOWER_NO_RESTART", "WATCHTOWER_NO_RESTART") is .Some(v) {
+        cfg.no_restart = v
+    }
+    if lookup_bool_pair(env, "BLOODTOWER_REMOVE_VOLUMES", "WATCHTOWER_REMOVE_VOLUMES") is .Some(v) {
+        cfg.remove_volumes = v
+    }
+    if lookup_bool_pair(env, "BLOODTOWER_LIFECYCLE_HOOKS", "WATCHTOWER_LIFECYCLE_HOOKS") is .Some(v) {
+        cfg.lifecycle_hooks = v
+    }
+    if lookup_pair(env, "BLOODTOWER_API_TOKEN", "WATCHTOWER_HTTP_API_TOKEN") is .Some(tok) {
+        cfg.http_api_token = .Some(tok)
+    }
+    if lookup_bool_pair(env, "BLOODTOWER_METRICS", "WATCHTOWER_HTTP_API_METRICS") is .Some(v) {
+        cfg.http_api_metrics = v
+    }
+    if lookup_pair(env, "BLOODTOWER_DOCKER_CONFIG", "DOCKER_CONFIG") is .Some(path) {
+        cfg.docker_config_path = normalize_docker_config_path(path)
+    }
+    if lookup_pair(env, "BLOODTOWER_REPO_USER", "REPO_USER") is .Some(user) {
+        cfg.repo_user = .Some(user)
+    }
+    if lookup_pair(env, "BLOODTOWER_REPO_PASS", "REPO_PASS") is .Some(pass) {
+        cfg.repo_pass = .Some(pass)
+    }
+
     cfg
+}
+
+/// Normalize a Docker config path: explicit `.json` files are kept, directories
+/// get `config.json` appended with a clean path join.
+pub fn normalize_docker_config_path(raw: str) -> str {
+    let trimmed = raw.trim()
+    let lower = std.text.ascii_lower_str(trimmed)
+    if lower.ends_with(".json") {
+        return trimmed
+    }
+    std.path.join(trimmed, "config.json")
 }
 
 /// Whether watchdog auto-heal is enabled for a container.
@@ -260,19 +313,34 @@ pub fn evaluate_container(cfg: TowerConfig, c: ContainerSummary) -> ContainerPol
     let norm_name = bloodtower_core.normalize_container_name(c.name)
     let stop_sig = resolve_label(c.labels, bloodtower_core.LABEL_BT_STOP_SIGNAL, bloodtower_core.LABEL_WT_STOP_SIGNAL)
     let no_pull = match resolve_label(c.labels, bloodtower_core.LABEL_BT_NO_PULL, bloodtower_core.LABEL_WT_NO_PULL) {
-        .Some(v) => bloodtower_core.parse_bool_str(v) ?? false,
-        .None => false,
+        .Some(v) => bloodtower_core.parse_bool_str(v) ?? cfg.no_pull,
+        .None => cfg.no_pull,
     }
     let no_restart = match resolve_label(c.labels, bloodtower_core.LABEL_BT_NO_RESTART, bloodtower_core.LABEL_WT_NO_RESTART) {
-        .Some(v) => bloodtower_core.parse_bool_str(v) ?? false,
-        .None => false,
+        .Some(v) => bloodtower_core.parse_bool_str(v) ?? cfg.no_restart,
+        .None => cfg.no_restart,
+    }
+    let pre_check_cmd = resolve_label(c.labels, bloodtower_core.LABEL_BT_PRE_CHECK, bloodtower_core.LABEL_WT_PRE_CHECK)
+    let pre_update_cmd = resolve_label(c.labels, bloodtower_core.LABEL_BT_PRE_UPDATE, bloodtower_core.LABEL_WT_PRE_UPDATE)
+    let post_update_cmd = resolve_label(c.labels, bloodtower_core.LABEL_BT_POST_UPDATE, bloodtower_core.LABEL_WT_POST_UPDATE)
+    let post_check_cmd = resolve_label(c.labels, bloodtower_core.LABEL_BT_POST_CHECK, bloodtower_core.LABEL_WT_POST_CHECK)
+
+    let base_policy = ContainerPolicy {
+        decision: FilterDecision.Update,
+        stop_signal: stop_sig,
+        no_pull,
+        no_restart,
+        pre_check_cmd,
+        pre_update_cmd,
+        post_update_cmd,
+        post_check_cmd,
     }
 
     // 1. Explicit disable list check.
     for i in 0..cfg.disable_containers.len() {
         let dis = bloodtower_core.normalize_container_name(cfg.disable_containers[i])
         if dis == norm_name || dis == c.id {
-            return skip_policy("disabled by config", stop_sig, no_pull, no_restart)
+            return skip_policy("disabled by config", base_policy)
         }
     }
 
@@ -287,7 +355,7 @@ pub fn evaluate_container(cfg: TowerConfig, c: ContainerSummary) -> ContainerPol
             false
         }
         if !matched {
-            return skip_policy("not in target list", stop_sig, no_pull, no_restart)
+            return skip_policy("not in target list", base_policy)
         }
     }
 
@@ -298,16 +366,16 @@ pub fn evaluate_container(cfg: TowerConfig, c: ContainerSummary) -> ContainerPol
             match label_scope {
                 .Some(c_scope) => {
                     if c_scope != wanted_scope {
-                        return skip_policy("scope mismatch", stop_sig, no_pull, no_restart)
+                        return skip_policy("scope mismatch", base_policy)
                     }
                 }
-                .None => return skip_policy("missing required scope label", stop_sig, no_pull, no_restart),
+                .None => return skip_policy("missing required scope label", base_policy),
             }
         }
         .None => {
             if label_scope is .Some(c_scope) {
                 if !c_scope.is_empty() {
-                    return skip_policy("scoped to another instance", stop_sig, no_pull, no_restart)
+                    return skip_policy("scoped to another instance", base_policy)
                 }
             }
         }
@@ -319,14 +387,14 @@ pub fn evaluate_container(cfg: TowerConfig, c: ContainerSummary) -> ContainerPol
         // Always eligible by state.
     } else if st == "restarting" {
         if !cfg.include_restarting {
-            return skip_policy("restarting container excluded", stop_sig, no_pull, no_restart)
+            return skip_policy("restarting container excluded", base_policy)
         }
     } else if st == "exited" || st == "created" || st == "stopped" || st == "paused" {
         if !cfg.include_stopped {
-            return skip_policy("stopped container excluded", stop_sig, no_pull, no_restart)
+            return skip_policy("stopped container excluded", base_policy)
         }
     } else {
-        return skip_policy("container state '${c.state}' not eligible", stop_sig, no_pull, no_restart)
+        return skip_policy("container state '${c.state}' not eligible", base_policy)
     }
 
     // 5. Enable / opt-in label policy.
@@ -335,12 +403,12 @@ pub fn evaluate_container(cfg: TowerConfig, c: ContainerSummary) -> ContainerPol
         .Some(v) => {
             let parsed = bloodtower_core.parse_bool_str(v) ?? false
             if !parsed {
-                return skip_policy("disabled by label", stop_sig, no_pull, no_restart)
+                return skip_policy("disabled by label", base_policy)
             }
         }
         .None => {
             if cfg.label_enable {
-                return skip_policy("label-enable active and container not opted in", stop_sig, no_pull, no_restart)
+                return skip_policy("label-enable active and container not opted in", base_policy)
             }
         }
     }
@@ -358,9 +426,7 @@ pub fn evaluate_container(cfg: TowerConfig, c: ContainerSummary) -> ContainerPol
 
     ContainerPolicy {
         decision,
-        stop_signal: stop_sig,
-        no_pull,
-        no_restart,
+        ..base_policy
     }
 }
 
@@ -461,17 +527,16 @@ priv fn topo_visit(
     out.push(items[idx].clone())
 }
 
-priv fn skip_policy(
-    reason: str,
-    stop_signal: Option<str>,
-    no_pull: bool,
-    no_restart: bool,
-) -> ContainerPolicy {
+priv fn skip_policy(reason: str, base: ContainerPolicy) -> ContainerPolicy {
     ContainerPolicy {
         decision: FilterDecision.Skip { reason: reason.clone() },
-        stop_signal: stop_signal.clone(),
-        no_pull,
-        no_restart,
+        stop_signal: base.stop_signal.clone(),
+        no_pull: base.no_pull,
+        no_restart: base.no_restart,
+        pre_check_cmd: base.pre_check_cmd.clone(),
+        pre_update_cmd: base.pre_update_cmd.clone(),
+        post_update_cmd: base.post_update_cmd.clone(),
+        post_check_cmd: base.post_check_cmd.clone(),
     }
 }
 

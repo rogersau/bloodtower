@@ -33,6 +33,13 @@ priv struct MockDockerState {
     fail_start_for_image_id: str = "",
     unhealthy_for_image_id: str = "",
     next_new_seq: u64 = 1,
+    captured_registry_auth_headers: Vec<str> = [],
+    captured_delete_targets: Vec<str> = [],
+    exec_log: Vec<str> = [],
+    exec_targets: Vec<str> = [],
+    exec_commands: Vec<(str, str)> = [],
+    exec_exit_code_for_substr: Vec<(str, i64)> = [],
+    next_exec_seq: u64 = 1,
 }
 
 priv fn serve_mock_docker_loop(
@@ -99,7 +106,7 @@ priv fn handle_mock_conn(
     let target = parts[1]
 
     let (status, status_text, chunked, resp_body) = std.sync.Shared.with_mutex(state) { mut st =>
-        dispatch_mock_docker(mut st, method, target, req_body)
+        dispatch_mock_docker(mut st, method, target, req_body, head_str)
     }
 
     let wire = std.bytes.Bytes.with_capacity(resp_body.len() + 128)
@@ -131,6 +138,7 @@ priv fn dispatch_mock_docker(
     method: str,
     target: str,
     body: str,
+    req_headers: str,
 ) -> (u16, str, bool, str) {
     st.call_log.push("${method} ${target}")
 
@@ -164,8 +172,45 @@ priv fn dispatch_mock_docker(
 
     if method == "POST" && target.starts_with("/images/create") {
         st.pulled_refs.push(target.clone())
+        if extract_header_value(req_headers, "x-registry-auth") is .Some(auth) {
+            st.captured_registry_auth_headers.push(auth)
+        }
         let stream = "{\"status\":\"Pulling from mock\"}\n{\"status\":\"Status: Downloaded newer image\"}\n"
         return (200u16, "OK", true, stream)
+    }
+
+    if method == "POST" && target.starts_with("/containers/") && target.ends_with("/exec") {
+        let cid = extract_container_id_before(target, "/exec")
+        let cmd = extract_exec_cmd(body)
+        let exec_id = "exec-${st.next_exec_seq}"
+        st.next_exec_seq += 1
+        st.exec_log.push(cmd.clone())
+        st.exec_targets.push(cid.clone())
+        st.exec_commands.push((exec_id.clone(), cmd))
+        return (201u16, "Created", false, "{\"Id\":\"${exec_id}\"}")
+    }
+
+    if method == "POST" && target.starts_with("/exec/") && target.ends_with("/start") {
+        return (200u16, "OK", false, "")
+    }
+
+    if method == "GET" && target.starts_with("/exec/") && target.ends_with("/json") {
+        let eid_v: view str = target[6..(target.len() - 5)]
+        let eid = eid_v.to_owned()
+        let cmd = ""
+        for i in 0..st.exec_commands.len() {
+            if st.exec_commands[i].0 == eid {
+                cmd = st.exec_commands[i].1.clone()
+            }
+        }
+        let code: i64 = 0
+        for i in 0..st.exec_exit_code_for_substr.len() {
+            if cmd.contains(st.exec_exit_code_for_substr[i].0) {
+                code = st.exec_exit_code_for_substr[i].1
+                break
+            }
+        }
+        return (200u16, "OK", false, "{\"ExitCode\":${code}}")
     }
 
     if method == "GET" && target.starts_with("/images/") && target.ends_with("/json") {
@@ -344,6 +389,7 @@ priv fn dispatch_mock_docker(
     }
 
     if method == "DELETE" && target.starts_with("/containers/") {
+        st.captured_delete_targets.push(target.clone())
         let cid = extract_id_after(target, "/containers/")
         let kept: Vec<MockContainer> = []
         let found = false
@@ -790,7 +836,7 @@ test "e2e bsqlite history and http.App dashboard and api endpoints" {
             assert ui_resp.status == 200u16
             let ui_body = std.text.from_utf8_lossy(ui_resp.body)
             assert ui_body.contains("BloodTower")
-            assert ui_body.contains("v0.2.0")
+            assert ui_body.contains("v0.3.0")
             assert ui_body.contains("Test Escalation")
             assert ui_body.contains("Rollback")
 
@@ -1406,6 +1452,646 @@ test "e2e watchdog autoheal circuit breaker and signed HMAC escalation webhook" 
 }
 
 // ---------------------------------------------------------------------------
+// E2E Test 8: Private registry auth (config.json + REPO_USER/REPO_PASS)
+// and global remove_volumes (`DELETE /containers/{id}?force=1&v=1`)
+// ---------------------------------------------------------------------------
+
+test "e2e private registry auth and remove_volumes query flag" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bt_e2e_regauth_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let sock_path = std.path.join(tmp.path(), "docker.sock")
+        let cfg_path = std.path.join(tmp.path(), "config.json")
+        let cfg_json = "{\"auths\":{\"ghcr.io\":{\"auth\":\"Y2ZndXNlcjpjZmdwYXNz\"}}}"
+        std.sys.write_text(cfg_path, cfg_json)?
+
+        let init_state = MockDockerState {}
+        init_state.containers.push(MockContainer {
+            id: "regauth00001",
+            name: "aa-config-app",
+            image: "ghcr.io/example/config-app:latest",
+            image_id: "sha256:regold111",
+            running: true,
+            health_status: .Some("healthy"),
+            labels: make_enabled_labels(false),
+            host_config_json: "{\"NetworkMode\":\"bridge\"}",
+            networks_json: "{\"bridge\":{}}",
+            network_mode: "bridge",
+        })
+        init_state.containers.push(MockContainer {
+            id: "regauth00002",
+            name: "bb-env-app",
+            image: "env-api.test/team/env-app:latest",
+            image_id: "sha256:regold222",
+            running: true,
+            health_status: .Some("healthy"),
+            labels: make_enabled_labels(false),
+            host_config_json: "{\"NetworkMode\":\"bridge\"}",
+            networks_json: "{\"bridge\":{}}",
+            network_mode: "bridge",
+        })
+        init_state.registry_image_ids.insert("ghcr.io/example/config-app:latest", "sha256:regnew111")
+        init_state.registry_image_ids.insert("env-api.test/team/env-app:latest", "sha256:regnew222")
+
+        let shared_mock = std.sync.Shared.new_mutex(move init_state)
+        defer std.sync.Shared.release_mutex(move shared_mock)
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+
+        let listener = std.sys.Unix.listen(sock_path, 32)?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+
+        scope {
+            let srv_task = fork {
+                let m = shared_mock.share()
+                defer std.sync.Shared.release_mutex(move m)
+                let st = stop.share()
+                defer std.sync.Shared.release_atomic(move st)
+                serve_mock_docker_loop(listener, m, st)
+            }
+
+            let cfg = bloodtower_core.config.TowerConfig {
+                socket_path: sock_path.clone(),
+                docker_config_path: cfg_path.clone(),
+                repo_user: .Some("repouser"),
+                repo_pass: .Some("repopass"),
+                label_enable: true,
+                cleanup: false,
+                include_stopped: false,
+                health_timeout_secs: 2,
+                soak_secs: 0,
+                remove_volumes: true,
+            }
+            let client = bloodtower.docker_unix.DockerClient.new(sock_path)
+            let cycle = bloodtower.runner.execute_cycle(cfg, client, "test-regauth", false, "", 10)
+            std.sync.Shared.with(stop) { a => a.store(true, std.sync.Ordering.Relaxed) }
+            srv_task.join_ok()
+
+            assert cycle.run.scanned == 2
+            assert cycle.run.updated == 2
+            assert cycle.run.failed == 0
+
+            let (auth_headers, delete_targets, removed_cts_len) =
+                std.sync.Shared.with_mutex(shared_mock) { ms =>
+                    (
+                        ms.captured_registry_auth_headers.clone(),
+                        ms.captured_delete_targets.clone(),
+                        ms.removed_containers.len(),
+                    )
+                }
+
+            assert auth_headers.len() == 2
+            let c0 = std.json.Cursor.new(std.bytes.of_str(decode_std_b64(auth_headers[0].clone())))
+            assert c0.str_or("username", "")? == "cfguser"
+            assert c0.str_or("password", "")? == "cfgpass"
+            assert c0.str_or("serveraddress", "")? == "ghcr.io"
+
+            let c1 = std.json.Cursor.new(std.bytes.of_str(decode_std_b64(auth_headers[1].clone())))
+            assert c1.str_or("username", "")? == "repouser"
+            assert c1.str_or("password", "")? == "repopass"
+            assert c1.str_or("serveraddress", "")? == "env-api.test"
+
+            assert removed_cts_len == 2
+            assert delete_targets.len() == 2
+            for i in 0..delete_targets.len() {
+                assert delete_targets[i].starts_with("/containers/")
+                assert delete_targets[i].contains("?force=1&v=1")
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// E2E Test 9: Lifecycle hooks (pre-check, pre-update, post-update, post-check)
+// Case A: all succeed; Case B: pre-update exit 75 skip; Case C: pre-update exit 1 abort
+// ---------------------------------------------------------------------------
+
+test "e2e lifecycle hooks order skip on exit 75 and abort with incident on nonzero" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // ---- Case A: all four hooks exit 0 and container is updated ----
+        {
+            let tmp = std.r#test.TempDir.with_prefix("bt_e2e_hooks_ok_")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let sock_path = std.path.join(tmp.path(), "docker.sock")
+
+            let labels = make_enabled_labels(false)
+            labels.insert(bloodtower_core.LABEL_WT_PRE_CHECK.clone(), "echo pre-check")
+            labels.insert(bloodtower_core.LABEL_WT_PRE_UPDATE.clone(), "echo pre-update")
+            labels.insert(bloodtower_core.LABEL_WT_POST_UPDATE.clone(), "echo post-update")
+            labels.insert(bloodtower_core.LABEL_WT_POST_CHECK.clone(), "echo post-check")
+
+            let init_state = MockDockerState {}
+            init_state.containers.push(MockContainer {
+                id: "lchold000001",
+                name: "app",
+                image: "ghcr.io/example/lifecycle-app:latest",
+                image_id: "sha256:lchold111",
+                running: true,
+                health_status: .Some("healthy"),
+                labels,
+                host_config_json: "{\"NetworkMode\":\"bridge\"}",
+                networks_json: "{\"bridge\":{}}",
+                network_mode: "bridge",
+            })
+            init_state.registry_image_ids.insert("ghcr.io/example/lifecycle-app:latest", "sha256:lchnew222")
+
+            let shared_mock = std.sync.Shared.new_mutex(move init_state)
+            defer std.sync.Shared.release_mutex(move shared_mock)
+            let stop = std.sync.Shared.new_atomic(false)
+            defer std.sync.Shared.release_atomic(move stop)
+
+            let listener = std.sys.Unix.listen(sock_path, 32)?
+            defer std.sys.Net.close_quiet(move listener)
+            std.sys.Net.set_nonblocking(listener, true)?
+
+            scope {
+                let srv_task = fork {
+                    let m = shared_mock.share()
+                    defer std.sync.Shared.release_mutex(move m)
+                    let st = stop.share()
+                    defer std.sync.Shared.release_atomic(move st)
+                    serve_mock_docker_loop(listener, m, st)
+                }
+
+                let cfg = bloodtower_core.config.TowerConfig {
+                    socket_path: sock_path.clone(),
+                    lifecycle_hooks: true,
+                    label_enable: true,
+                    cleanup: false,
+                    include_stopped: false,
+                    health_timeout_secs: 2,
+                    soak_secs: 0,
+                }
+                let client = bloodtower.docker_unix.DockerClient.new(sock_path)
+                let cycle = bloodtower.runner.execute_cycle(cfg, client, "test-hooks-ok", false, "", 10)
+                std.sync.Shared.with(stop) { a => a.store(true, std.sync.Ordering.Relaxed) }
+                srv_task.join_ok()
+
+                assert cycle.run.scanned == 1
+                assert cycle.run.updated == 1
+                assert cycle.run.failed == 0
+                assert cycle.events.len() == 1
+                assert cycle.events[0].outcome == "updated"
+
+                let (exec_cmds, exec_tgts, new_id, new_running, old_removed) =
+                    std.sync.Shared.with_mutex(shared_mock) { ms =>
+                        let nid = ""
+                        let nrun = false
+                        for i in 0..ms.containers.len() {
+                            let c = ms.containers[i]
+                            if c.name == "app" && c.id != "lchold000001" {
+                                nid = c.id.clone()
+                                nrun = c.running
+                            }
+                        }
+                        let old_gone = false
+                        for i in 0..ms.removed_containers.len() {
+                            if ms.removed_containers[i] == "lchold000001" { old_gone = true }
+                        }
+                        (
+                            ms.exec_log.clone(),
+                            ms.exec_targets.clone(),
+                            nid,
+                            nrun,
+                            old_gone,
+                        )
+                    }
+
+                assert !new_id.is_empty()
+                assert new_id != "lchold000001"
+                assert new_running
+                assert old_removed
+
+                assert exec_cmds.len() == 4
+                assert exec_cmds[0].contains("pre-check")
+                assert exec_cmds[1].contains("pre-update")
+                assert exec_cmds[2].contains("post-update")
+                assert exec_cmds[3].contains("post-check")
+                assert exec_tgts.len() == 4
+                assert exec_tgts[0] == "lchold000001"
+                assert exec_tgts[1] == "lchold000001"
+                assert exec_tgts[2] == new_id
+                assert exec_tgts[3] == new_id
+            }
+        }
+
+        // ---- Case B: pre-update exits 75 (EX_TEMPFAIL) -> clean skip, no mutations ----
+        {
+            let tmp = std.r#test.TempDir.with_prefix("bt_e2e_hooks_skip_")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let sock_path = std.path.join(tmp.path(), "docker.sock")
+
+            let labels = make_enabled_labels(false)
+            labels.insert(bloodtower_core.LABEL_WT_PRE_CHECK.clone(), "echo pre-check")
+            labels.insert(bloodtower_core.LABEL_WT_PRE_UPDATE.clone(), "echo pre-update")
+            labels.insert(bloodtower_core.LABEL_WT_POST_UPDATE.clone(), "echo post-update")
+            labels.insert(bloodtower_core.LABEL_WT_POST_CHECK.clone(), "echo post-check")
+
+            let init_state = MockDockerState {}
+            init_state.exec_exit_code_for_substr.push(("pre-update", 75))
+            init_state.containers.push(MockContainer {
+                id: "lchskip00001",
+                name: "app",
+                image: "ghcr.io/example/lifecycle-skip:latest",
+                image_id: "sha256:lchskipold",
+                running: true,
+                health_status: .Some("healthy"),
+                labels,
+                host_config_json: "{\"NetworkMode\":\"bridge\"}",
+                networks_json: "{\"bridge\":{}}",
+                network_mode: "bridge",
+            })
+            init_state.registry_image_ids.insert("ghcr.io/example/lifecycle-skip:latest", "sha256:lchskipnew")
+
+            let shared_mock = std.sync.Shared.new_mutex(move init_state)
+            defer std.sync.Shared.release_mutex(move shared_mock)
+            let stop = std.sync.Shared.new_atomic(false)
+            defer std.sync.Shared.release_atomic(move stop)
+
+            let listener = std.sys.Unix.listen(sock_path, 32)?
+            defer std.sys.Net.close_quiet(move listener)
+            std.sys.Net.set_nonblocking(listener, true)?
+
+            scope {
+                let srv_task = fork {
+                    let m = shared_mock.share()
+                    defer std.sync.Shared.release_mutex(move m)
+                    let st = stop.share()
+                    defer std.sync.Shared.release_atomic(move st)
+                    serve_mock_docker_loop(listener, m, st)
+                }
+
+                let cfg = bloodtower_core.config.TowerConfig {
+                    socket_path: sock_path.clone(),
+                    lifecycle_hooks: true,
+                    label_enable: true,
+                    cleanup: false,
+                    include_stopped: false,
+                    health_timeout_secs: 2,
+                    soak_secs: 0,
+                }
+                let client = bloodtower.docker_unix.DockerClient.new(sock_path)
+                let cycle = bloodtower.runner.execute_cycle(cfg, client, "test-hooks-skip", false, "", 10)
+                std.sync.Shared.with(stop) { a => a.store(true, std.sync.Ordering.Relaxed) }
+                srv_task.join_ok()
+
+                assert cycle.run.scanned == 1
+                assert cycle.run.updated == 0
+                assert cycle.run.skipped == 1
+                assert cycle.run.failed == 0
+                assert cycle.events.len() == 1
+                assert cycle.events[0].outcome == "skipped"
+                assert cycle.events[0].detail.contains("exit 75")
+                assert cycle.incidents.len() == 0
+
+                let (ct_count, kept_id, kept_name, kept_running, kept_img, exec_cmds, call_log, removed_len) =
+                    std.sync.Shared.with_mutex(shared_mock) { ms =>
+                        let kid = ""
+                        let kname = ""
+                        let krun = false
+                        let kimg = ""
+                        if ms.containers.len() > 0 {
+                            kid = ms.containers[0].id.clone()
+                            kname = ms.containers[0].name.clone()
+                            krun = ms.containers[0].running
+                            kimg = ms.containers[0].image_id.clone()
+                        }
+                        (
+                            ms.containers.len(),
+                            kid,
+                            kname,
+                            krun,
+                            kimg,
+                            ms.exec_log.clone(),
+                            ms.call_log.clone(),
+                            ms.removed_containers.len(),
+                        )
+                    }
+
+                assert ct_count == 1
+                assert kept_id == "lchskip00001"
+                assert kept_name == "app"
+                assert kept_running
+                assert kept_img == "sha256:lchskipold"
+                assert removed_len == 0
+                assert exec_cmds.len() >= 2
+                assert exec_cmds[0].contains("pre-check")
+                assert exec_cmds[1].contains("pre-update")
+                for i in 0..call_log.len() {
+                    assert !call_log[i].contains("/stop")
+                    assert !call_log[i].contains("/rename")
+                    assert !call_log[i].contains("/containers/create")
+                }
+            }
+        }
+
+        // ---- Case C: pre-update exits 1 -> abort safely and emit incident ----
+        {
+            let tmp = std.r#test.TempDir.with_prefix("bt_e2e_hooks_fail_")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let sock_path = std.path.join(tmp.path(), "docker.sock")
+
+            let labels = make_enabled_labels(false)
+            labels.insert(bloodtower_core.LABEL_WT_PRE_CHECK.clone(), "echo pre-check")
+            labels.insert(bloodtower_core.LABEL_WT_PRE_UPDATE.clone(), "echo pre-update")
+            labels.insert(bloodtower_core.LABEL_WT_POST_UPDATE.clone(), "echo post-update")
+            labels.insert(bloodtower_core.LABEL_WT_POST_CHECK.clone(), "echo post-check")
+
+            let init_state = MockDockerState {}
+            init_state.exec_exit_code_for_substr.push(("pre-update", 1))
+            init_state.containers.push(MockContainer {
+                id: "lchfail00001",
+                name: "app",
+                image: "ghcr.io/example/lifecycle-fail:latest",
+                image_id: "sha256:lchfailold",
+                running: true,
+                health_status: .Some("healthy"),
+                labels,
+                host_config_json: "{\"NetworkMode\":\"bridge\"}",
+                networks_json: "{\"bridge\":{}}",
+                network_mode: "bridge",
+            })
+            init_state.registry_image_ids.insert("ghcr.io/example/lifecycle-fail:latest", "sha256:lchfailnew")
+
+            let shared_mock = std.sync.Shared.new_mutex(move init_state)
+            defer std.sync.Shared.release_mutex(move shared_mock)
+            let stop = std.sync.Shared.new_atomic(false)
+            defer std.sync.Shared.release_atomic(move stop)
+
+            let listener = std.sys.Unix.listen(sock_path, 32)?
+            defer std.sys.Net.close_quiet(move listener)
+            std.sys.Net.set_nonblocking(listener, true)?
+
+            scope {
+                let srv_task = fork {
+                    let m = shared_mock.share()
+                    defer std.sync.Shared.release_mutex(move m)
+                    let st = stop.share()
+                    defer std.sync.Shared.release_atomic(move st)
+                    serve_mock_docker_loop(listener, m, st)
+                }
+
+                let cfg = bloodtower_core.config.TowerConfig {
+                    socket_path: sock_path.clone(),
+                    lifecycle_hooks: true,
+                    label_enable: true,
+                    cleanup: false,
+                    include_stopped: false,
+                    health_timeout_secs: 2,
+                    soak_secs: 0,
+                }
+                let client = bloodtower.docker_unix.DockerClient.new(sock_path)
+                let cycle = bloodtower.runner.execute_cycle(cfg, client, "test-hooks-fail", false, "", 10)
+                std.sync.Shared.with(stop) { a => a.store(true, std.sync.Ordering.Relaxed) }
+                srv_task.join_ok()
+
+                assert cycle.run.scanned == 1
+                assert cycle.run.updated == 0
+                assert cycle.run.skipped == 0
+                assert cycle.run.failed == 1
+                assert cycle.events.len() == 1
+                assert cycle.events[0].outcome == "failed"
+                assert cycle.events[0].detail.contains("pre-update hook failed")
+                assert cycle.incidents.len() == 1
+                assert cycle.incidents[0].event_type == "update_failed"
+                assert cycle.incidents[0].severity == "error"
+                assert cycle.incidents[0].container == "app"
+                assert cycle.incidents[0].reason.contains("pre-update hook failed (exit 1)")
+
+                let (ct_count, kept_id, kept_running, kept_img, call_log, removed_len) =
+                    std.sync.Shared.with_mutex(shared_mock) { ms =>
+                        let kid = ""
+                        let krun = false
+                        let kimg = ""
+                        if ms.containers.len() > 0 {
+                            kid = ms.containers[0].id.clone()
+                            krun = ms.containers[0].running
+                            kimg = ms.containers[0].image_id.clone()
+                        }
+                        (
+                            ms.containers.len(),
+                            kid,
+                            krun,
+                            kimg,
+                            ms.call_log.clone(),
+                            ms.removed_containers.len(),
+                        )
+                    }
+
+                assert ct_count == 1
+                assert kept_id == "lchfail00001"
+                assert kept_running
+                assert kept_img == "sha256:lchfailold"
+                assert removed_len == 0
+                for i in 0..call_log.len() {
+                    assert !call_log[i].contains("/stop")
+                    assert !call_log[i].contains("/rename")
+                    assert !call_log[i].contains("/containers/create")
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// E2E Test 10: Watchtower HTTP API (`POST /v1/update`) Bearer auth and Prometheus `/v1/metrics`
+// ---------------------------------------------------------------------------
+
+test "e2e watchtower v1 update bearer auth and prometheus metrics" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        tls.Unaudited,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bt_e2e_v1api_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db_path = std.path.join(tmp.path(), "bloodtower.db")
+
+        let loopback = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127u8, 0u8, 0u8, 1u8]), 0u16)
+        let listener = std.sys.Net.listen(loopback, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let st = bloodtower.runner.TowerRuntimeState {
+            started_at: 1700000000,
+            docker_connected: true,
+            scans_total: 3,
+            total_scanned: 7,
+            total_updated: 2,
+            last_run: .Some(bloodtower.history.RunRecord {
+                trigger: "schedule",
+                scanned: 5,
+                updated: 2,
+                skipped: 3,
+            }),
+        }
+        let shared_st = std.sync.Shared.new_mutex(move st)
+        defer std.sync.Shared.release_mutex(move shared_st)
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+        let cmd_ch: std.sync.Channel<bloodtower.web.DaemonCommand> = std.sync.Channel.new(16)
+        defer std.sync.Channel.release(move cmd_ch)
+        let log_broker = std.sync.Shared.new_mutex(bloodtower.web.LogBroker {})
+        defer std.sync.Shared.release_mutex(move log_broker)
+        let token = "secret-token"
+
+        scope {
+            let srv = fork {
+                let s = shared_st.share()
+                defer std.sync.Shared.release_mutex(move s)
+                let st_flag = stop.share()
+                defer std.sync.Shared.release_atomic(move st_flag)
+                let sink = cmd_ch.sink()
+                defer std.sync.Sink.release(move sink)
+                let broker = log_broker.share()
+                defer std.sync.Shared.release_mutex(move broker)
+                let db_copy = db_path.clone()
+                provide {
+                    bloodtower.web.TowerAppWithAuth(
+                        s,
+                        db_copy,
+                        sink,
+                        broker,
+                        .Some("secret-token"),
+                        true,
+                    ),
+                } {
+                    try {
+                        http.serve_on(listener, http.ServeOptions { tick_ms: .Some(25), drain_ms: 200 }) { _ms =>
+                            if (std.sync.Shared.with(st_flag) { a => a.load(std.sync.Ordering.Relaxed) }) {
+                                http.TickAction.Stop
+                            } else {
+                                http.TickAction.Continue
+                            }
+                        }?
+                    } catch {
+                        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("e2e v1 api IO error: ${kind}"),
+                        _ => std.sys.Stdio.eprintln("e2e v1 api stopped"),
+                    }
+                }
+            }
+
+            let base = "http://127.0.0.1:${port}"
+            let r_noauth = try http.Client.post("${base}/v1/update", http.ClientBody.Empty, http.RequestOptions {})
+            let r_wrong = try http.Client.post(
+                "${base}/v1/update",
+                http.ClientBody.Empty,
+                http.RequestOptions { bearer: .Some("wrong-token") },
+            )
+            let r_ok = try http.Client.post(
+                "${base}/v1/update",
+                http.ClientBody.Empty,
+                http.RequestOptions { bearer: .Some(token.clone()) },
+            )
+            let r_metrics_noauth = try http.Client.get("${base}/v1/metrics", http.RequestOptions {})
+            let r_metrics_ok = try http.Client.get(
+                "${base}/v1/metrics",
+                http.RequestOptions { bearer: .Some(token.clone()) },
+            )
+
+            std.sync.Shared.with(stop) { a => a.store(true, std.sync.Ordering.Relaxed) }
+            srv.join_ok()
+
+            let noauth_resp = r_noauth?
+            assert noauth_resp.status == 401u16
+            let wrong_resp = r_wrong?
+            assert wrong_resp.status == 401u16
+
+            let ok_resp = r_ok?
+            assert ok_resp.status == 202u16
+            assert cmd_ch.try_recv() == .Ok(bloodtower.web.DaemonCommand.RunCycle { dry_run: false })
+
+            let m_noauth = r_metrics_noauth?
+            assert m_noauth.status == 401u16
+
+            let m_ok = r_metrics_ok?
+            assert m_ok.status == 200u16
+            let m_body = std.text.from_utf8_lossy(m_ok.body)
+            assert m_body.contains("bloodtower_up 1")
+            assert m_body.contains("bloodtower_scans_total 3")
+            assert m_body.contains("watchtower_scans_total 3")
+            assert m_body.contains("watchtower_containers_updated 2")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 11: Multi-provider notifications (Slack/Telegram/ntfy/Gotify) & v0.3 CLI flags
+// ---------------------------------------------------------------------------
+
+test "v0.3 multi-provider notifications and new CLI flags" {
+    let slack_url = bloodtower.notify.resolve_webhook_url("slack://T1/B2/C3")
+    assert slack_url == "https://hooks.slack.com/services/T1/B2/C3"
+    assert bloodtower.notify.is_slack_webhook(slack_url)
+
+    let tg_url = bloodtower.notify.resolve_webhook_url("telegram://tok@telegram?chats=999")
+    assert tg_url == "https://api.telegram.org/bottok/sendMessage?chat_id=999"
+    assert bloodtower.notify.is_telegram_webhook(tg_url)
+
+    let ntfy_url = bloodtower.notify.resolve_webhook_url("ntfy://ntfy.sh/mytopic")
+    assert ntfy_url == "https://ntfy.sh/mytopic"
+    assert bloodtower.notify.is_ntfy_webhook(ntfy_url)
+
+    let gotify_url = bloodtower.notify.resolve_webhook_url("gotify://gotify.local/apptok")
+    assert gotify_url == "https://gotify.local/message?token=apptok"
+    assert bloodtower.notify.is_gotify_webhook(gotify_url)
+
+    let run = bloodtower.history.RunRecord {
+        trigger: "schedule",
+        scanned: 1,
+        updated: 1,
+    }
+    let evs: Vec<bloodtower.history.ContainerEventRecord> = [
+        bloodtower.history.ContainerEventRecord {
+            container_name: "duckdns",
+            image: "lscr.io/linuxserver/duckdns",
+            outcome: "updated",
+            detail: "updated and removed old image",
+        },
+    ]
+
+    let slack_payload = bloodtower.notify.build_webhook_payload(slack_url, run, evs)
+    assert slack_payload.contains("\"text\":")
+    assert slack_payload.contains("BloodTower v0.3.0")
+    assert slack_payload.contains("duckdns")
+
+    let tg_payload = bloodtower.notify.build_webhook_payload(tg_url, run, evs)
+    assert tg_payload.contains("\"chat_id\":\"999\"")
+    assert tg_payload.contains("\"text\":")
+
+    let ntfy_payload = bloodtower.notify.build_webhook_payload(ntfy_url, run, evs)
+    assert ntfy_payload.contains("BloodTower v0.3.0")
+    assert ntfy_payload.contains("- duckdns")
+    assert !ntfy_payload.starts_with("{")
+
+    let gotify_payload = bloodtower.notify.build_webhook_payload(gotify_url, run, evs)
+    assert gotify_payload.contains("\"title\":\"BloodTower v0.3.0\"")
+    assert gotify_payload.contains("\"priority\":5")
+    assert gotify_payload.contains("\"message\":")
+
+    let args: Vec<str> = [
+        "--no-pull",
+        "--no-restart",
+        "--remove-volumes",
+        "--lifecycle-hooks",
+        "--api-token", "secret-token",
+        "--no-metrics",
+        "--docker-config", "/etc/docker",
+    ]
+    let parsed = bloodtower.parse_cli_args(args)?
+    assert parsed.no_pull
+    assert parsed.no_restart
+    assert parsed.remove_volumes
+    assert parsed.lifecycle_hooks
+    assert parsed.api_token == .Some("secret-token")
+    assert parsed.no_metrics
+    assert parsed.docker_config_path == .Some("/etc/docker/config.json")
+}
+
+// ---------------------------------------------------------------------------
 // Small test-only helpers for mock Docker HTTP parsing
 // ---------------------------------------------------------------------------
 
@@ -1526,6 +2212,68 @@ priv fn extract_json_network_mode(body: str) -> str {
         }
     }
     ""
+}
+
+priv fn extract_header_value(headers: str, wanted_lower: str) -> Option<str> {
+    let lines = headers.split("\r\n")
+    for i in 1..lines.len() {
+        let line = lines[i]
+        let colon_res = try line.find(":")
+        if colon_res is .Ok(pos) {
+            let k_v: view str = line[0..pos]
+            let v_v: view str = line[(pos + 1)..]
+            let key = std.text.ascii_lower_str(k_v.to_owned().trim())
+            if key == wanted_lower {
+                return .Some(v_v.to_owned().trim())
+            }
+        }
+    }
+    .None
+}
+
+priv fn extract_exec_cmd(body: str) -> str {
+    let cur = std.json.Cursor.new(std.bytes.of_str(body))
+    let cmd_opt: Option<str> = try {
+        let arr = cur.field("Cmd")?
+        let parts: Vec<str> = []
+        while arr.next_elem()? is .Some(el) {
+            parts.push(el.as_str()?)
+        }
+        if parts.len() >= 3 {
+            .Some(parts[2].clone())
+        } else {
+            let joined = ""
+            for i in 0..parts.len() {
+                if i > 0 { joined.push(" ") }
+                joined.push(parts[i].clone())
+            }
+            .Some(joined)
+        }
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    match cmd_opt {
+        .Some(cmd) => if cmd.is_empty() { body.clone() } else { cmd },
+        .None => body.clone(),
+    }
+}
+
+priv fn decode_std_b64(s: str) -> str {
+    let raw_opt: Option<Vec<u8>> = try {
+        .Some(std.enc.base64_decode_vec(std.bytes.of_str(s), std.enc.Base64.Standard)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    let .Some(raw) = raw_opt else { return "" }
+    let text_opt: Option<str> = try {
+        .Some(std.text.from_utf8(raw)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    match text_opt {
+        .Some(text) => text,
+        .None => "",
+    }
 }
 
 priv fn hex_u64(n: u64) -> str {

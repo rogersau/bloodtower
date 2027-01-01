@@ -1,6 +1,6 @@
 namespace bloodtower_core
 
-pub const VERSION: str = "0.2.0"
+pub const VERSION: str = "0.3.0"
 
 // Watchtower-compatible label keys.
 pub const LABEL_WT_ENABLE: str = "com.centurylinklabs.watchtower.enable"
@@ -10,6 +10,10 @@ pub const LABEL_WT_SCOPE: str = "com.centurylinklabs.watchtower.scope"
 pub const LABEL_WT_STOP_SIGNAL: str = "com.centurylinklabs.watchtower.stop-signal"
 pub const LABEL_WT_NO_PULL: str = "com.centurylinklabs.watchtower.no-pull"
 pub const LABEL_WT_NO_RESTART: str = "com.centurylinklabs.watchtower.no-restart"
+pub const LABEL_WT_PRE_CHECK: str = "com.centurylinklabs.watchtower.lifecycle.pre-check"
+pub const LABEL_WT_PRE_UPDATE: str = "com.centurylinklabs.watchtower.lifecycle.pre-update"
+pub const LABEL_WT_POST_UPDATE: str = "com.centurylinklabs.watchtower.lifecycle.post-update"
+pub const LABEL_WT_POST_CHECK: str = "com.centurylinklabs.watchtower.lifecycle.post-check"
 
 // First-party BloodTower label keys (take precedence over Watchtower labels when both exist).
 pub const LABEL_BT_ENABLE: str = "com.bloodtower.enable"
@@ -19,6 +23,10 @@ pub const LABEL_BT_SCOPE: str = "com.bloodtower.scope"
 pub const LABEL_BT_STOP_SIGNAL: str = "com.bloodtower.stop-signal"
 pub const LABEL_BT_NO_PULL: str = "com.bloodtower.no-pull"
 pub const LABEL_BT_NO_RESTART: str = "com.bloodtower.no-restart"
+pub const LABEL_BT_PRE_CHECK: str = "com.bloodtower.lifecycle.pre-check"
+pub const LABEL_BT_PRE_UPDATE: str = "com.bloodtower.lifecycle.pre-update"
+pub const LABEL_BT_POST_UPDATE: str = "com.bloodtower.lifecycle.post-update"
+pub const LABEL_BT_POST_CHECK: str = "com.bloodtower.lifecycle.post-check"
 pub const LABEL_BT_AUTOHEAL: str = "com.bloodtower.autoheal"
 pub const LABEL_AUTOHEAL_LEGACY: str = "autoheal"
 

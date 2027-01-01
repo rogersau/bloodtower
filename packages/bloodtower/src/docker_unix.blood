@@ -42,7 +42,20 @@ pub fn DockerClient.request(
 ) -> bloodtower_core.docker_api.HttpResponse
 needs { std.sys.Unix, std.sys.Net }
 fails { DockerClientError } {
-    let raw = client.request_raw(method, path, body)?
+    client.request_with_headers(method, path, [], body)?
+}
+
+/// Perform one HTTP/1.1 request/response round-trip with extra request headers.
+pub fn DockerClient.request_with_headers(
+    client: DockerClient,
+    method: str,
+    path: str,
+    extra_headers: [(str, str)],
+    body: str,
+) -> bloodtower_core.docker_api.HttpResponse
+needs { std.sys.Unix, std.sys.Net }
+fails { DockerClientError } {
+    let raw = client.request_raw_with_headers(method, path, extra_headers, body)?
     let body_text = std.text.from_utf8_lossy(raw.body.view_of())
     bloodtower_core.docker_api.HttpResponse {
         status: raw.status,
@@ -60,6 +73,18 @@ priv fn DockerClient.request_raw(
 ) -> RawDockerResponse
 needs { std.sys.Unix, std.sys.Net }
 fails { DockerClientError } {
+    client.request_raw_with_headers(method, path, [], body)?
+}
+
+priv fn DockerClient.request_raw_with_headers(
+    client: DockerClient,
+    method: str,
+    path: str,
+    extra_headers: [(str, str)],
+    body: str,
+) -> RawDockerResponse
+needs { std.sys.Unix, std.sys.Net }
+fails { DockerClientError } {
     let fd = try {
         std.sys.Unix.connect(client.socket_path)?
     } catch {
@@ -69,7 +94,12 @@ fails { DockerClientError } {
     }
     defer std.sys.Net.close_quiet(move fd)
 
-    let wire_req = bloodtower_core.docker_api.build_http_request(method, path, body)
+    let wire_req = bloodtower_core.docker_api.build_http_request_with_headers(
+        method,
+        path,
+        extra_headers,
+        body,
+    )
     try {
         std.sys.Net.send(fd, wire_req)?
     } catch {
@@ -152,8 +182,21 @@ pub fn DockerClient.pull_image(
     client: DockerClient,
     image_ref: str,
 ) needs { std.sys.Unix, std.sys.Net } fails { DockerClientError } {
+    client.pull_image_with_auth(image_ref, .None)?
+}
+
+/// Pull an image, optionally sending a Docker `X-Registry-Auth` header.
+pub fn DockerClient.pull_image_with_auth(
+    client: DockerClient,
+    image_ref: str,
+    registry_auth: Option<str>,
+) needs { std.sys.Unix, std.sys.Net } fails { DockerClientError } {
+    let headers: [(str, str)] = match registry_auth {
+        .Some(auth) => if auth.is_empty() { [] } else { [("X-Registry-Auth", auth.clone())] },
+        .None => [],
+    }
     let path = bloodtower_core.docker_api.pull_image_path(image_ref)
-    let resp = client.request("POST", path, "")?
+    let resp = client.request_with_headers("POST", path, headers, "")?
     ensure_ok_status(resp)?
     // Docker pull streams NDJSON progress lines; check for an error object in the stream.
     let lines = resp.body.lines()
@@ -267,12 +310,77 @@ pub fn DockerClient.remove_container(
     id: str,
     force: bool,
 ) needs { std.sys.Unix, std.sys.Net } fails { DockerClientError } {
-    let path = bloodtower_core.docker_api.remove_container_path(id, force)
+    client.remove_container_with_volumes(id, force, false)?
+}
+
+/// Remove a container, optionally removing its anonymous volumes (`&v=1`).
+pub fn DockerClient.remove_container_with_volumes<
+    F: bloodtower_core.docker_api.FlagValue,
+    V: bloodtower_core.docker_api.FlagValue,
+>(
+    client: DockerClient,
+    id: str,
+    force: F,
+    remove_volumes: V,
+) needs { std.sys.Unix, std.sys.Net } fails { DockerClientError } {
+    let path = bloodtower_core.docker_api.remove_container_path_with_volumes(id, force, remove_volumes)
     let resp = client.request("DELETE", path, "")?
     if resp.status == 404u16 {
         return
     }
     ensure_ok_status(resp)?
+}
+
+/// Execute a one-shot command inside a running container (`POST /containers/{id}/exec` +
+/// `POST /exec/{id}/start` + `GET /exec/{id}/json`). Returns `(exit_code, output)`.
+pub fn DockerClient.exec_in_container(
+    client: DockerClient,
+    container_id: str,
+    cmd: str,
+) -> Result<(i64, str), str>
+needs { std.sys.Unix, std.sys.Net } {
+    let create_path = bloodtower_core.docker_api.exec_create_path(container_id)
+    let create_payload = bloodtower_core.docker_api.build_exec_create_payload(cmd)
+    let create_resp = match (try client.request("POST", create_path, create_payload)) {
+        .Ok(resp) => resp,
+        .Err(err) => return .Err("exec create failed: ${err.describe()}"),
+    }
+    if create_resp.status < 200u16 || create_resp.status >= 300u16 {
+        let msg = extract_docker_error_message(create_resp.body)
+        return .Err("exec create HTTP ${create_resp.status}: ${msg}")
+    }
+    let exec_id = match (try bloodtower_core.docker_api.parse_exec_id(create_resp.body)) {
+        .Ok(id) => id,
+        .Err(err) => return .Err("exec create parse failed: ${err}"),
+    }
+
+    let start_path = bloodtower_core.docker_api.exec_start_path(exec_id)
+    let start_payload = bloodtower_core.docker_api.exec_start_payload()
+    let start_raw = match (try client.request_raw("POST", start_path, start_payload)) {
+        .Ok(raw) => raw,
+        .Err(err) => return .Err("exec start failed: ${err.describe()}"),
+    }
+    if start_raw.status < 200u16 || start_raw.status >= 300u16 {
+        let err_body = std.text.from_utf8_lossy(start_raw.body.view_of())
+        let msg = extract_docker_error_message(err_body)
+        return .Err("exec start HTTP ${start_raw.status}: ${msg}")
+    }
+    let output = bloodtower_core.docker_api.decode_docker_log_stream(start_raw.body.view_of())
+
+    let inspect_path = bloodtower_core.docker_api.exec_inspect_path(exec_id)
+    let inspect_resp = match (try client.request("GET", inspect_path, "")) {
+        .Ok(resp) => resp,
+        .Err(err) => return .Err("exec inspect failed: ${err.describe()}"),
+    }
+    if inspect_resp.status < 200u16 || inspect_resp.status >= 300u16 {
+        let msg = extract_docker_error_message(inspect_resp.body)
+        return .Err("exec inspect HTTP ${inspect_resp.status}: ${msg}")
+    }
+    let exit_code = match (try bloodtower_core.docker_api.parse_exec_exit_code(inspect_resp.body)) {
+        .Ok(code) => code,
+        .Err(err) => return .Err("exec inspect parse failed: ${err}"),
+    }
+    .Ok((exit_code, output))
 }
 
 /// Delete an old image (`DELETE /images/{id}`).

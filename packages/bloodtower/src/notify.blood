@@ -1,6 +1,38 @@
 namespace bloodtower.notify
 
-/// Resolve a Watchtower/Shoutrrr `discord://token@id` URL or keep a direct HTTP(S) webhook URL.
+priv fn strip_url_userinfo(authority: str) -> str {
+    let trimmed = authority.trim()
+    if trimmed.contains("@") {
+        let parts = trimmed.split("@")
+        if parts.len() >= 2 {
+            return parts[parts.len() - 1].trim().clone()
+        }
+    }
+    trimmed.clone()
+}
+
+priv fn url_query_param(url: str, key: str) -> Option<str> {
+    if !url.contains("?") {
+        return .None
+    }
+    let parts = url.split("?")
+    if parts.len() < 2 {
+        return .None
+    }
+    let q = parts[1].clone()
+    let pairs = q.split("&")
+    let prefix = "${key}="
+    for i in 0..pairs.len() {
+        if pairs[i].starts_with(prefix) {
+            let v: view str = pairs[i][prefix.len()..]
+            return .Some(v.to_owned())
+        }
+    }
+    .None
+}
+
+/// Resolve a Watchtower/Shoutrrr notification URL (Discord, Slack, Telegram, ntfy, Gotify) or keep
+/// a direct HTTP(S) webhook URL.
 pub fn resolve_webhook_url(raw: str) -> str {
     let trimmed = raw.trim()
     if trimmed.starts_with("discord://") {
@@ -13,6 +45,104 @@ pub fn resolve_webhook_url(raw: str) -> str {
             }
         }
     }
+    if trimmed.starts_with("slack://") {
+        let rest_v: view str = trimmed[8..]
+        let rest0 = rest_v.to_owned()
+        let rest = if rest0.starts_with("hook:") {
+            let r: view str = rest0[5..]
+            r.to_owned()
+        } else if rest0.contains("@") {
+            let parts = rest0.split("@")
+            if parts.len() >= 2 {
+                parts[parts.len() - 1].clone()
+            } else {
+                rest0.clone()
+            }
+        } else {
+            rest0.clone()
+        }
+        let path_part = if rest.contains("?") {
+            let parts = rest.split("?")
+            if parts.len() >= 1 { parts[0].clone() } else { rest.clone() }
+        } else {
+            rest.clone()
+        }
+        let raw_parts = path_part.split("/")
+        let parts: Vec<str> = []
+        for i in 0..raw_parts.len() {
+            let seg = raw_parts[i].trim()
+            if !seg.is_empty() {
+                parts.push(seg.clone())
+            }
+        }
+        if parts.len() >= 3 {
+            return "https://hooks.slack.com/services/${parts[0]}/${parts[1]}/${parts[2]}"
+        }
+    }
+    if trimmed.starts_with("telegram://") {
+        let rest_v: view str = trimmed[11..]
+        let rest = rest_v.to_owned()
+        let token = if rest.contains("@") {
+            let parts = rest.split("@")
+            if parts.len() >= 2 && !parts[0].is_empty() {
+                parts[0].trim().clone()
+            } else {
+                ""
+            }
+        } else if rest.contains("/") {
+            let parts = rest.split("/")
+            if parts.len() >= 1 {
+                parts[0].trim().clone()
+            } else {
+                ""
+            }
+        } else {
+            rest.trim().clone()
+        }
+        if !token.is_empty() {
+            if url_query_param(rest.clone(), "chats") is .Some(raw_chats) {
+                let chat_list = raw_chats.trim()
+                let first_chat = if chat_list.contains(",") {
+                    let cs = chat_list.split(",")
+                    if cs.len() >= 1 { cs[0].trim().clone() } else { "" }
+                } else {
+                    chat_list.clone()
+                }
+                if !first_chat.is_empty() {
+                    return "https://api.telegram.org/bot${token}/sendMessage?chat_id=${first_chat}"
+                }
+            }
+        }
+    }
+    if trimmed.starts_with("ntfy://") {
+        let rest_v: view str = trimmed[7..]
+        let rest = rest_v.to_owned()
+        let halves = rest.split("/")
+        if halves.len() >= 2 {
+            let host = strip_url_userinfo(halves[0].clone())
+            let topic = halves[1].trim()
+            if !host.is_empty() && !topic.is_empty() {
+                return "https://${host}/${topic}"
+            }
+        } else if !rest.trim().is_empty() {
+            let topic = strip_url_userinfo(rest.trim().clone())
+            if !topic.is_empty() {
+                return "https://ntfy.sh/${topic}"
+            }
+        }
+    }
+    if trimmed.starts_with("gotify://") {
+        let rest_v: view str = trimmed[9..]
+        let rest = rest_v.to_owned()
+        let halves = rest.split("/")
+        if halves.len() >= 2 {
+            let host = strip_url_userinfo(halves[0].clone())
+            let token = halves[1].trim()
+            if !host.is_empty() && !token.is_empty() {
+                return "https://${host}/message?token=${token}"
+            }
+        }
+    }
     trimmed
 }
 
@@ -22,7 +152,48 @@ pub fn is_discord_webhook(url: str) -> bool {
     lower.contains("discord.com/api/webhooks/") || lower.contains("discordapp.com/api/webhooks/")
 }
 
-/// Format a webhook JSON body (Discord-compatible `content` + `embeds` OR generic structured JSON).
+/// Detect whether the resolved webhook URL targets Slack.
+pub fn is_slack_webhook(url: str) -> bool {
+    let lower = std.text.ascii_lower_str(url)
+    lower.contains("hooks.slack.com/services/")
+}
+
+/// Detect whether the resolved webhook URL targets Telegram.
+pub fn is_telegram_webhook(url: str) -> bool {
+    let lower = std.text.ascii_lower_str(url)
+    lower.contains("api.telegram.org/bot")
+}
+
+/// Detect whether the resolved webhook URL targets ntfy.
+pub fn is_ntfy_webhook(url: str) -> bool {
+    let lower = std.text.ascii_lower_str(url)
+    lower.contains("ntfy")
+}
+
+/// Detect whether the resolved webhook URL targets Gotify.
+pub fn is_gotify_webhook(url: str) -> bool {
+    let lower = std.text.ascii_lower_str(url)
+    lower.contains("/message?token=") || lower.contains("gotify")
+}
+
+priv fn plain_summary_text(
+    run: bloodtower.history.RunRecord,
+    events: [bloodtower.history.ContainerEventRecord],
+) -> str {
+    let mode = if run.dry_run { "dry-run" } else { "live" }
+    let lines = "BloodTower v${bloodtower_core.VERSION} (${mode}, trigger: ${run.trigger}) — scanned ${run.scanned}, updated ${run.updated}, dry-run ${run.dry_run_updates}, rolled back ${run.rolled_back}, failed ${run.failed}"
+    for i in 0..events.len() {
+        let ev = events[i]
+        if ev.outcome == "skipped" { continue }
+        lines.push("\n- ${ev.container_name} (${ev.image}): ${ev.outcome}")
+        if !ev.detail.is_empty() {
+            lines.push(" — ${ev.detail}")
+        }
+    }
+    lines
+}
+
+/// Format a provider-specific webhook body (Discord, Slack, Telegram, Gotify, ntfy, or generic JSON).
 pub fn build_webhook_payload(
     url: str,
     run: bloodtower.history.RunRecord,
@@ -42,6 +213,28 @@ pub fn build_webhook_payload(
         }
         let esc = bloodtower_core.json_escape(lines)
         return "{\"username\":\"BloodTower\",\"content\":\"${esc}\"}"
+    }
+    if is_slack_webhook(url) {
+        let text = plain_summary_text(run, events)
+        let esc = bloodtower_core.json_escape(text)
+        return "{\"text\":\"${esc}\"}"
+    }
+    if is_telegram_webhook(url) {
+        let text = plain_summary_text(run, events)
+        let esc = bloodtower_core.json_escape(text)
+        if url_query_param(url, "chat_id") is .Some(chat_id) {
+            let esc_cid = bloodtower_core.json_escape(chat_id.trim())
+            return "{\"chat_id\":\"${esc_cid}\",\"text\":\"${esc}\"}"
+        }
+        return "{\"text\":\"${esc}\"}"
+    }
+    if is_gotify_webhook(url) {
+        let text = plain_summary_text(run, events)
+        let esc = bloodtower_core.json_escape(text)
+        return "{\"title\":\"BloodTower v${bloodtower_core.VERSION}\",\"message\":\"${esc}\",\"priority\":5}"
+    }
+    if is_ntfy_webhook(url) {
+        return plain_summary_text(run, events)
     }
 
     let out = "{"
@@ -83,11 +276,17 @@ needs { http.Client } {
         return .Ok(())
     }
     let payload = build_webhook_payload(url, run, events)
+    let is_ntfy = is_ntfy_webhook(url)
+    let headers: Vec<(str, str)> = []
+    if is_ntfy {
+        headers.push(("Content-Type", "text/plain; charset=utf-8"))
+        headers.push(("Title", "BloodTower v${bloodtower_core.VERSION}"))
+    } else {
+        headers.push(("Content-Type", "application/json"))
+    }
+    headers.push(("User-Agent", "BloodTower/${bloodtower_core.VERSION}"))
     let opts = http.RequestOptions {
-        headers: [
-            ("Content-Type", "application/json"),
-            ("User-Agent", "BloodTower/${bloodtower_core.VERSION}"),
-        ],
+        headers: move headers,
         timeout: .Some(http.ClientTimeout {
             connect_ms: timeout_ms,
             headers_ms: timeout_ms,
@@ -96,7 +295,12 @@ needs { http.Client } {
         }),
         max_response_bytes: .Some(65536),
     }
-    let res = try http.Client.post(url, http.ClientBody.Json { data: payload }, opts)
+    let body: http.ClientBody = if is_ntfy {
+        http.ClientBody.Text { data: payload }
+    } else {
+        http.ClientBody.Json { data: payload }
+    }
+    let res = try http.Client.post(url, move body, opts)
     match res {
         .Ok(resp) => {
             if resp.status >= 200u16 && resp.status < 300u16 {

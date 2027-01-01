@@ -1,0 +1,301 @@
+namespace bloodtower_core.parity
+
+priv fn decode_std_b64(s: str) -> str {
+    let raw_opt: Option<Vec<u8>> = try {
+        .Some(std.enc.base64_decode_vec(std.bytes.of_str(s), std.enc.Base64.Standard)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    let .Some(raw) = raw_opt else { return "" }
+    let text_opt: Option<str> = try {
+        .Some(std.text.from_utf8(raw)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    match text_opt {
+        .Some(text) => text,
+        .None => "",
+    }
+}
+
+priv fn auth_config(key: str, auth: str) -> str {
+    "{\"auths\":{\"${key}\":{\"auth\":\"${auth}\"}}}"
+}
+
+test "watchtower v0.3 env parity defaults and parsing" {
+    let defaults = bloodtower_core.config.config_from_env(Map.new())
+    assert !defaults.no_pull
+    assert !defaults.no_restart
+    assert !defaults.remove_volumes
+    assert !defaults.lifecycle_hooks
+    assert defaults.http_api_token == .None
+    assert defaults.http_api_metrics
+    assert defaults.docker_config_path == "/config.json"
+    assert defaults.repo_user == .None
+    assert defaults.repo_pass == .None
+
+    let env: Map<str, str> = Map.new()
+    env.insert("WATCHTOWER_NO_PULL", "true")
+    env.insert("WATCHTOWER_NO_RESTART", "true")
+    env.insert("WATCHTOWER_REMOVE_VOLUMES", "true")
+    env.insert("WATCHTOWER_LIFECYCLE_HOOKS", "true")
+    env.insert("WATCHTOWER_HTTP_API_TOKEN", "tok-123")
+    env.insert("WATCHTOWER_HTTP_API_METRICS", "false")
+    env.insert("DOCKER_CONFIG", "/tmp/docker-cfg-dir")
+    env.insert("REPO_USER", "bot")
+    env.insert("REPO_PASS", "secret")
+    let cfg = bloodtower_core.config.config_from_env(env)
+    assert cfg.no_pull
+    assert cfg.no_restart
+    assert cfg.remove_volumes
+    assert cfg.lifecycle_hooks
+    assert cfg.http_api_token == .Some("tok-123")
+    assert !cfg.http_api_metrics
+    assert cfg.docker_config_path == "/tmp/docker-cfg-dir/config.json"
+    assert cfg.repo_user == .Some("bot")
+    assert cfg.repo_pass == .Some("secret")
+
+    let env2: Map<str, str> = Map.new()
+    env2.insert("DOCKER_CONFIG", "/tmp/custom.json")
+    env2.insert("WATCHTOWER_HTTP_API_TOKEN", "wt-tok")
+    env2.insert("BLOODTOWER_API_TOKEN", "bt-tok")
+    env2.insert("WATCHTOWER_NO_PULL", "true")
+    env2.insert("BLOODTOWER_NO_PULL", "false")
+    let cfg2 = bloodtower_core.config.config_from_env(env2)
+    assert cfg2.docker_config_path == "/tmp/custom.json"
+    assert cfg2.http_api_token == .Some("bt-tok")
+    assert !cfg2.no_pull
+}
+
+test "lifecycle hook labels resolve with BloodTower precedence and global flag override" {
+    let labels: Map<str, str> = Map.new()
+    labels.insert(bloodtower_core.LABEL_WT_PRE_CHECK.clone(), "echo pre-check")
+    labels.insert(bloodtower_core.LABEL_WT_PRE_UPDATE.clone(), "echo pre-update")
+    labels.insert(bloodtower_core.LABEL_WT_POST_UPDATE.clone(), "echo post-update")
+    labels.insert(bloodtower_core.LABEL_WT_POST_CHECK.clone(), "echo post-check")
+    let c = bloodtower_core.config.ContainerSummary {
+        id: "aaaa11112222",
+        name: "/duckdns",
+        image: "lscr.io/linuxserver/duckdns",
+        image_id: "sha256:1",
+        state: "running",
+        labels,
+    }
+    let cfg = bloodtower_core.config.TowerConfig {}
+    let pol = bloodtower_core.config.evaluate_container(cfg, c)
+    assert pol.pre_check_cmd == .Some("echo pre-check")
+    assert pol.pre_update_cmd == .Some("echo pre-update")
+    assert pol.post_update_cmd == .Some("echo post-update")
+    assert pol.post_check_cmd == .Some("echo post-check")
+
+    // BloodTower labels take precedence over Watchtower lifecycle hooks.
+    let labels_prec: Map<str, str> = Map.new()
+    labels_prec.insert(bloodtower_core.LABEL_WT_PRE_UPDATE.clone(), "wt cmd")
+    labels_prec.insert(bloodtower_core.LABEL_BT_PRE_UPDATE.clone(), "bt cmd")
+    labels_prec.insert(bloodtower_core.LABEL_WT_POST_CHECK.clone(), "wt post")
+    labels_prec.insert(bloodtower_core.LABEL_BT_POST_CHECK.clone(), "bt post")
+    let c_prec = bloodtower_core.config.ContainerSummary {
+        id: "bbbb11112222",
+        name: "/sonarr",
+        image: "lscr.io/linuxserver/sonarr:latest",
+        image_id: "sha256:2",
+        state: "running",
+        labels: labels_prec,
+    }
+    let pol_prec = bloodtower_core.config.evaluate_container(cfg, c_prec)
+    assert pol_prec.pre_update_cmd == .Some("bt cmd")
+    assert pol_prec.post_check_cmd == .Some("bt post")
+    assert pol_prec.pre_check_cmd == .None
+
+    // Global no_pull / no_restart apply when labels are absent and explicit labels can override.
+    let cfg_global = bloodtower_core.config.TowerConfig {
+        no_pull: true,
+        no_restart: true,
+    }
+    let plain = bloodtower_core.config.ContainerSummary {
+        id: "cccc11112222",
+        name: "/plain",
+        image: "nginx:latest",
+        image_id: "sha256:3",
+        state: "running",
+    }
+    let pol_plain = bloodtower_core.config.evaluate_container(cfg_global, plain)
+    assert pol_plain.no_pull
+    assert pol_plain.no_restart
+
+    let labels_override: Map<str, str> = Map.new()
+    labels_override.insert(bloodtower_core.LABEL_WT_NO_PULL.clone(), "false")
+    labels_override.insert(bloodtower_core.LABEL_BT_NO_RESTART.clone(), "false")
+    let override_c = bloodtower_core.config.ContainerSummary {
+        id: "dddd11112222",
+        name: "/override",
+        image: "nginx:latest",
+        image_id: "sha256:4",
+        state: "running",
+        labels: labels_override,
+    }
+    let pol_override = bloodtower_core.config.evaluate_container(cfg_global, override_c)
+    assert !pol_override.no_pull
+    assert !pol_override.no_restart
+
+    // Skipped containers still carry resolved lifecycle hook commands.
+    let skip_labels: Map<str, str> = Map.new()
+    skip_labels.insert(bloodtower_core.LABEL_WT_ENABLE.clone(), "false")
+    skip_labels.insert(bloodtower_core.LABEL_WT_PRE_CHECK.clone(), "echo skip-check")
+    let skip_c = bloodtower_core.config.ContainerSummary {
+        id: "eeee11112222",
+        name: "/skip",
+        image: "nginx:latest",
+        image_id: "sha256:5",
+        state: "running",
+        labels: skip_labels,
+    }
+    let pol_skip = bloodtower_core.config.evaluate_container(cfg, skip_c)
+    assert pol_skip.decision is bloodtower_core.config.FilterDecision.Skip { .. }
+    assert pol_skip.pre_check_cmd == .Some("echo skip-check")
+}
+
+test "http headers, volume removal, and exec API helpers" {
+    let req = bloodtower_core.docker_api.build_http_request_with_headers(
+        "POST",
+        "/images/create?fromImage=ghcr.io%2Forg%2Fapp",
+        [("X-Registry-Auth", "abc123")],
+        "",
+    )
+    let req_str = std.text.from_utf8_slice(req)?
+    assert req_str.starts_with("POST /images/create?fromImage=ghcr.io%2Forg%2Fapp HTTP/1.1\r\n")
+    assert req_str.contains("X-Registry-Auth: abc123\r\n")
+    assert req_str.contains("Content-Length: 0\r\n")
+    assert req_str.contains("Connection: close\r\n\r\n")
+
+    assert bloodtower_core.docker_api.remove_container_path_with_volumes("abc123", true, false) == "/containers/abc123?force=1"
+    assert bloodtower_core.docker_api.remove_container_path_with_volumes("abc123", true, true) == "/containers/abc123?force=1&v=1"
+    assert bloodtower_core.docker_api.remove_container_path_with_volumes("abc123", false, true) == "/containers/abc123?force=0&v=1"
+    assert bloodtower_core.docker_api.remove_container_path("abc123", false) == "/containers/abc123?force=0"
+
+    assert bloodtower_core.docker_api.exec_create_path("c123") == "/containers/c123/exec"
+    assert bloodtower_core.docker_api.exec_start_path("e456") == "/exec/e456/start"
+    assert bloodtower_core.docker_api.exec_inspect_path("e456") == "/exec/e456/json"
+    assert bloodtower_core.docker_api.exec_start_payload() == "{\"Detach\":false,\"Tty\":false}"
+    assert bloodtower_core.docker_api.build_exec_create_payload("echo hi") == "{\"AttachStdout\":true,\"AttachStderr\":true,\"Cmd\":[\"/bin/sh\",\"-c\",\"echo hi\"]}"
+
+    let quoted_payload = bloodtower_core.docker_api.build_exec_create_payload("echo \"quoted\"")
+    let qcur = std.json.Cursor.new(std.bytes.of_str(quoted_payload))
+    assert qcur.bool_or("AttachStdout", false)?
+    assert qcur.bool_or("AttachStderr", false)?
+    let cmd_arr = qcur.field("Cmd")?
+    assert cmd_arr.index(0)?.as_str()? == "/bin/sh"
+    assert cmd_arr.index(1)?.as_str()? == "-c"
+    assert cmd_arr.index(2)?.as_str()? == "echo \"quoted\""
+
+    assert bloodtower_core.docker_api.parse_exec_id("{\"Id\":\"exec-123\"}")? == "exec-123"
+    let missing_exec_id = try {
+        let _ = bloodtower_core.docker_api.parse_exec_id("{}")?
+        false
+    } catch {
+        bloodtower_core.docker_api.DockerApiError.MissingField { .. } => true,
+        _ => ?,
+    }
+    assert missing_exec_id
+
+    assert bloodtower_core.docker_api.parse_exec_exit_code("{\"ExitCode\":0}")? == 0
+    assert bloodtower_core.docker_api.parse_exec_exit_code("{\"ExitCode\":137}")? == 137
+    let missing_exit_code = try {
+        let _ = bloodtower_core.docker_api.parse_exec_exit_code("{}")?
+        false
+    } catch {
+        bloodtower_core.docker_api.DockerApiError.MissingField { .. } => true,
+        _ => ?,
+    }
+    assert missing_exit_code
+}
+
+test "registry host extraction and auth header encoding" {
+    assert bloodtower_core.docker_api.registry_host_of_image("lscr.io/linuxserver/duckdns") == "lscr.io"
+    assert bloodtower_core.docker_api.registry_host_of_image("ghcr.io/org/app:stable") == "ghcr.io"
+    assert bloodtower_core.docker_api.registry_host_of_image("localhost:5000/myimg:v2") == "localhost:5000"
+    assert bloodtower_core.docker_api.registry_host_of_image("localhost/app") == "localhost"
+    assert bloodtower_core.docker_api.registry_host_of_image("nginx:latest") == "https://index.docker.io/v1/"
+    assert bloodtower_core.docker_api.registry_host_of_image("library/nginx") == "https://index.docker.io/v1/"
+    assert bloodtower_core.docker_api.registry_host_of_image("nginx@sha256:abc") == "https://index.docker.io/v1/"
+
+    assert bloodtower_core.docker_api.encode_registry_auth_header("user", "pass", "ghcr.io") == "eyJ1c2VybmFtZSI6InVzZXIiLCJwYXNzd29yZCI6InBhc3MiLCJzZXJ2ZXJhZGRyZXNzIjoiZ2hjci5pbyJ9"
+
+    let escaped = bloodtower_core.docker_api.encode_registry_auth_header("u\"ser", "p\\ass", "localhost:5000")
+    let decoded = decode_std_b64(escaped)
+    let dcur = std.json.Cursor.new(std.bytes.of_str(decoded))
+    assert dcur.str_or("username", "")? == "u\"ser"
+    assert dcur.str_or("password", "")? == "p\\ass"
+    assert dcur.str_or("serveraddress", "")? == "localhost:5000"
+}
+
+test "docker config auth parsing matches Docker Hub and private registries" {
+    // Docker Hub canonical config key.
+    let hub_cfg = auth_config("https://index.docker.io/v1/", "dXNlcjpwYXNz")
+    let .Some(hub_hdr) = bloodtower_core.docker_api.parse_docker_config_auth(hub_cfg, "nginx:latest") else {
+        assert false
+        return
+    }
+    let hc = std.json.Cursor.new(std.bytes.of_str(decode_std_b64(hub_hdr)))
+    assert hc.str_or("username", "")? == "user"
+    assert hc.str_or("password", "")? == "pass"
+    assert hc.str_or("serveraddress", "")? == "https://index.docker.io/v1/"
+
+    // Docker Hub aliases docker.io / registry-1.docker.io.
+    let alias_cfg = auth_config("docker.io", "YWxpY2U6czNjcmV0")
+    let .Some(alias_hdr) = bloodtower_core.docker_api.parse_docker_config_auth(alias_cfg, "docker.io/library/alpine:latest") else {
+        assert false
+        return
+    }
+    let ac = std.json.Cursor.new(std.bytes.of_str(decode_std_b64(alias_hdr)))
+    assert ac.str_or("username", "")? == "alice"
+    assert ac.str_or("password", "")? == "s3cret"
+    assert ac.str_or("serveraddress", "")? == "docker.io"
+
+    let r1_cfg = auth_config("registry-1.docker.io", "Ym90OmdocF9hYmM=")
+    assert bloodtower_core.docker_api.parse_docker_config_auth(r1_cfg, "redis:7") is .Some(_)
+
+    // Private registries: bare host, URL form, and host:port.
+    let ghcr_cfg = auth_config("ghcr.io", "dXNlcjpwYXNz")
+    let .Some(ghcr_hdr) = bloodtower_core.docker_api.parse_docker_config_auth(ghcr_cfg, "ghcr.io/org/app:stable") else {
+        assert false
+        return
+    }
+    let gc = std.json.Cursor.new(std.bytes.of_str(decode_std_b64(ghcr_hdr)))
+    assert gc.str_or("serveraddress", "")? == "ghcr.io"
+
+    let lscr_cfg = auth_config("https://lscr.io/v1/", "ZGVtbzpkZW1vLXBhc3M=")
+    let .Some(lscr_hdr) = bloodtower_core.docker_api.parse_docker_config_auth(lscr_cfg, "lscr.io/linuxserver/duckdns") else {
+        assert false
+        return
+    }
+    let lc = std.json.Cursor.new(std.bytes.of_str(decode_std_b64(lscr_hdr)))
+    assert lc.str_or("username", "")? == "demo"
+    assert lc.str_or("password", "")? == "demo-pass"
+    assert lc.str_or("serveraddress", "")? == "https://lscr.io/v1/"
+
+    let local_cfg = auth_config("localhost:5000", "dXNlcjpwYXNz")
+    let .Some(local_hdr) = bloodtower_core.docker_api.parse_docker_config_auth(local_cfg, "localhost:5000/myorg/app:v2") else {
+        assert false
+        return
+    }
+    let loc = std.json.Cursor.new(std.bytes.of_str(decode_std_b64(local_hdr)))
+    assert loc.str_or("serveraddress", "")? == "localhost:5000"
+
+    // Missing auth, unmatched host, malformed JSON, and missing auths section.
+    assert bloodtower_core.docker_api.parse_docker_config_auth("{\"auths\":{}}", "nginx:latest") == .None
+    assert bloodtower_core.docker_api.parse_docker_config_auth(ghcr_cfg, "lscr.io/linuxserver/duckdns") == .None
+    assert bloodtower_core.docker_api.parse_docker_config_auth("not-json", "nginx:latest") == .None
+    assert bloodtower_core.docker_api.parse_docker_config_auth("{}", "nginx:latest") == .None
+
+    // Direct username/password fields without base64 auth.
+    let direct_cfg = "{\"auths\":{\"ghcr.io\":{\"username\":\"directuser\",\"password\":\"directpass\"}}}"
+    let .Some(direct_hdr) = bloodtower_core.docker_api.parse_docker_config_auth(direct_cfg, "ghcr.io/org/app") else {
+        assert false
+        return
+    }
+    let dc = std.json.Cursor.new(std.bytes.of_str(decode_std_b64(direct_hdr)))
+    assert dc.str_or("username", "")? == "directuser"
+    assert dc.str_or("password", "")? == "directpass"
+    assert dc.str_or("serveraddress", "")? == "ghcr.io"
+}
