@@ -6,7 +6,7 @@
 
 **Updates your Docker containers. Rolls back the ones that break.**
 
-Drop-in [Watchtower](https://github.com/nickfedor/watchtower) replacement written in pure [Blood](https://blood-lang.org) · Companion to [BitBlood](https://github.com/rogersau/bitblood)
+Drop-in [Watchtower](https://github.com/containrrr/watchtower) replacement written in pure [Blood](https://blood-lang.org) · Companion to [BitBlood](https://github.com/rogersau/bitblood)
 
 [![Release](https://img.shields.io/badge/Release-v0.2.0-dc1f3a?style=flat-square)](https://github.com/rogersau/bloodtower/releases)
 [![Tests](https://img.shields.io/badge/Tests-47%2F47%20Passing-16a34a?style=flat-square)](packages)
