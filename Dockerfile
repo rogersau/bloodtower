@@ -64,6 +64,12 @@ RUN set -eu; \
 # ---------------------------------------------------------------------------
 FROM scratch AS bloodtower
 
+LABEL org.opencontainers.image.title="BloodTower"
+LABEL org.opencontainers.image.description="Drop-in Watchtower replacement in pure Blood: scheduled Docker updates, health checks, automatic rollback and auto-heal."
+LABEL org.opencontainers.image.url="https://github.com/rogersau/bloodtower"
+LABEL org.opencontainers.image.source="https://github.com/rogersau/bloodtower"
+LABEL org.opencontainers.image.licenses="MIT"
+
 COPY --from=build-bloodtower /rootfs /
 
 ENV PATH="/usr/local/bin:/bin"

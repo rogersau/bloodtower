@@ -21,6 +21,35 @@ Drop-in [Watchtower](https://github.com/nickfedor/watchtower) replacement writte
 
 BloodTower watches Docker containers over `/var/run/docker.sock`, updates them on a 5- or 6-field timezone-aware cron schedule, losslessly recreates them (preserving mounts, env, ports, GPU `DeviceRequests`, networks, labels, and restart policies), verifies running and `HEALTHCHECK` status with **automatic rollback**, continuously auto-heals unhealthy containers, persists history in `bsqlite`, escalates unrecoverable failures over HMAC-SHA256 signed webhooks, and serves an embedded dark Web UI + JSON API.
 
+## Quick Start
+
+Pull the prebuilt multi-arch (`linux/amd64`, `linux/arm64`) image directly from GitHub Container Registry:
+
+```sh
+docker pull ghcr.io/rogersau/bloodtower:latest
+```
+
+Drop-in `docker-compose.yml` replacement for Watchtower:
+
+```yaml
+services:
+  bloodtower:
+    image: ghcr.io/rogersau/bloodtower:latest
+    container_name: bloodtower
+    restart: unless-stopped
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./bloodtower-data:/data
+    ports:
+      - "8080:8080"
+    environment:
+      - TZ=Australia/Sydney
+      - WATCHTOWER_SCHEDULE=0 0 3 * * *
+      - WATCHTOWER_CLEANUP=true
+      - BLOODTOWER_AUTOHEAL=true
+      - BLOODTOWER_SOAK_SECONDS=15m
+```
+
 ## Resource Footprint
 
 Measured live watching 15 Docker containers with the embedded Web UI, `bsqlite` history store, and 30s watchdog active:

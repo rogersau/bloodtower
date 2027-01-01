@@ -1,0 +1,201 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      push_docker:
+        description: "Push multi-arch Docker image to GHCR (true/false)"
+        required: false
+        default: "true"
+
+permissions:
+  contents: write
+  packages: write
+
+env:
+  BLOOD_VERSION: "0.0.30"
+
+jobs:
+  binaries:
+    name: Native binary (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install native linker toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld ca-certificates curl
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version "${BLOOD_VERSION}"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Check, lint & test workspace
+        run: |
+          blood pkg fetch
+          blood check
+          blood lint bloodtower_core
+          blood lint
+          blood test
+
+      - name: Build & package native binary
+        run: |
+          mkdir -p dist stage
+          blood build --frozen --release -o "dist/bloodtower-linux-${{ matrix.arch }}" bloodtower.main
+          chmod 0755 "dist/bloodtower-linux-${{ matrix.arch }}"
+          "./dist/bloodtower-linux-${{ matrix.arch }}" --version
+
+          cp "dist/bloodtower-linux-${{ matrix.arch }}" stage/bloodtower
+          cp LICENSE README.md stage/
+          tar -czf "dist/bloodtower-linux-${{ matrix.arch }}.tar.gz" -C stage .
+          ls -lh dist/
+
+      - name: Upload binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bloodtower-linux-${{ matrix.arch }}
+          path: dist/*
+
+  github-release:
+    name: Publish GitHub Release
+    runs-on: ubuntu-24.04
+    needs: [binaries]
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - name: Download all binary artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd dist
+          sha256sum bloodtower-linux-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/bloodtower-linux-x86_64
+            dist/bloodtower-linux-x86_64.tar.gz
+            dist/bloodtower-linux-arm64
+            dist/bloodtower-linux-arm64.tar.gz
+            dist/SHA256SUMS.txt
+
+  docker-build:
+    name: Build & push GHCR image (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    needs: [binaries]
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.push_docker == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-24.04
+          - platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute image name
+        id: meta
+        run: |
+          REPO_LOWER="$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          echo "image=ghcr.io/${REPO_LOWER}" >> "$GITHUB_OUTPUT"
+
+      - name: Build & push by digest
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=${{ steps.meta.outputs.image }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=bloodtower-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=bloodtower-${{ matrix.arch }}
+
+      - name: Export digest
+        run: |
+          mkdir -p /tmp/digests
+          digest="${{ steps.build.outputs.digest }}"
+          touch "/tmp/digests/${digest#sha256:}"
+
+      - name: Upload digest
+        uses: actions/upload-artifact@v4
+        with:
+          name: digests-${{ matrix.arch }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  docker-merge:
+    name: Publish multi-arch GHCR manifest
+    runs-on: ubuntu-24.04
+    needs: [docker-build]
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.push_docker == 'true'
+    steps:
+      - name: Download digests
+        uses: actions/download-artifact@v4
+        with:
+          pattern: digests-*
+          path: /tmp/digests
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create & push multi-arch manifest list
+        run: |
+          REPO_LOWER="$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          IMAGE="ghcr.io/${REPO_LOWER}"
+          TAG_ARGS="-t ${IMAGE}:latest"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VER="${GITHUB_REF#refs/tags/}"
+            SEMVER="${VER#v}"
+            MAJOR_MINOR="${SEMVER%.*}"
+            TAG_ARGS="${TAG_ARGS} -t ${IMAGE}:${VER} -t ${IMAGE}:${SEMVER} -t ${IMAGE}:${MAJOR_MINOR}"
+          fi
+          DIGEST_REFS="$(printf "${IMAGE}@sha256:%s " $(ls -1 /tmp/digests))"
+          echo "Merging manifests: ${DIGEST_REFS}"
+          echo "Tags: ${TAG_ARGS}"
+          docker buildx imagetools create ${TAG_ARGS} ${DIGEST_REFS}
+          docker buildx imagetools inspect "${IMAGE}:latest"
