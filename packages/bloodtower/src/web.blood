@@ -501,7 +501,7 @@ priv fn text_resp(status: u16, ct: str, body: str) -> http.Response {
         .with_header("Cache-Control", "no-store")
 }
 
-const DASHBOARD_HTML: str = r#"<!doctype html>
+const DASHBOARD_HTML: str = r##"<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -719,4 +719,4 @@ refresh(); setInterval(refresh, 5000);
 </script>
 </body>
 </html>
-"#
+"##
