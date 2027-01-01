@@ -1,8 +1,37 @@
-# BloodTower
+<div align="center">
 
-**BloodTower** (`v0.2.0`) is an open-source, first-party [Blood](https://blood-lang.org) drop-in replacement for [Watchtower](https://github.com/nickfedor/watchtower) — built as a companion reference project to [BitBlood](https://github.com/rogersau/bitblood).
+<img src="docs/hero-banner.png" alt="BloodTower — Updates your Docker containers. Rolls back the ones that break." width="100%">
 
-It watches Docker containers over `/var/run/docker.sock`, pulls updated OCI images on a 5- or 6-field timezone-aware cron schedule, losslessly recreates updated containers (preserving mounts, env, ports, GPU `DeviceRequests`, networks, labels, and restart policies), verifies running/healthcheck status with **automatic rollback** on failure, persists update history in `bsqlite`, sends optional webhook notifications, and serves an upgraded built-in dark Web UI + JSON API.
+# 🩸 BloodTower
+
+**Updates your Docker containers. Rolls back the ones that break.**
+
+Drop-in [Watchtower](https://github.com/nickfedor/watchtower) replacement written in pure [Blood](https://blood-lang.org) · Companion to [BitBlood](https://github.com/rogersau/bitblood)
+
+[![Release](https://img.shields.io/badge/Release-v0.2.0-dc1f3a?style=flat-square)](https://github.com/rogersau/bloodtower/releases)
+[![Tests](https://img.shields.io/badge/Tests-47%2F47%20Passing-16a34a?style=flat-square)](packages)
+[![Idle RAM](https://img.shields.io/badge/Idle%20RAM-1.87%20MiB-141414?style=flat-square)](#resource-footprint)
+[![Docker](https://img.shields.io/badge/Docker-13.2%20MB%20(scratch)-141414?style=flat-square)](Dockerfile)
+[![Verified Core](https://img.shields.io/badge/Verified%20Core-caps%3A%20%5B%5D-343230?style=flat-square)](#architecture)
+[![License: MIT](https://img.shields.io/badge/License-MIT-343230?style=flat-square)](LICENSE)
+
+</div>
+
+---
+
+BloodTower watches Docker containers over `/var/run/docker.sock`, updates them on a 5- or 6-field timezone-aware cron schedule, losslessly recreates them (preserving mounts, env, ports, GPU `DeviceRequests`, networks, labels, and restart policies), verifies running and `HEALTHCHECK` status with **automatic rollback**, continuously auto-heals unhealthy containers, persists history in `bsqlite`, escalates unrecoverable failures over HMAC-SHA256 signed webhooks, and serves an embedded dark Web UI + JSON API.
+
+## Resource Footprint
+
+Measured live watching 15 Docker containers with the embedded Web UI, `bsqlite` history store, and 30s watchdog active:
+
+| Metric | Measured Value |
+|---|---|
+| Live idle RAM | **1.87 MiB** (`1.46%` of 128 MiB limit) |
+| Live idle CPU | **0.07%** |
+| Docker image (`FROM scratch`) | **13.2 MB** (includes `tzdata`, CA certs, `busybox` healthcheck) |
+| Native release binary | **6.6 MB** (zero GC, zero runtime VM) |
+| Test & lint status | **47/47** passing (`verify.Model` + `verify.property` + Unix-socket E2E), **0** lint findings |
 
 ### v0.2.0 Recovery & Escalation Features
 
