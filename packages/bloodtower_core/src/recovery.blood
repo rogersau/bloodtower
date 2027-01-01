@@ -1,0 +1,348 @@
+namespace bloodtower_core.recovery
+
+/// Post-update soak record: tracks the previous image so the watchdog can roll back
+/// if the newly updated container becomes unhealthy before `soak_until`.
+@derive(Eq, Show)
+pub struct SoakRecord {
+    pub container_name: str,
+    pub container_id: str,
+    pub image_ref: str,
+    pub old_image_id: str,
+    pub new_image_id: str,
+    pub updated_at: i64,
+    pub soak_until: i64,
+}
+
+/// Restart history and circuit-breaker state for one container.
+@derive(Eq, Show)
+pub struct RestartRecord {
+    pub container_name: str,
+    pub timestamps: Vec<i64> = [],
+    pub last_attempt_at: i64 = 0,
+    pub circuit_open_until: i64 = 0,
+    pub escalated: bool = false,
+}
+
+/// Snapshot of a container's runtime health used by the pure watchdog evaluator.
+@derive(Eq, Show)
+pub struct ContainerHealthSnapshot {
+    pub id: str,
+    pub name: str,
+    pub image_ref: str,
+    pub image_id: str,
+    pub running: bool,
+    pub state_status: str,
+    pub health_status: Option<str> = .None,
+    pub exit_code: i64 = 0,
+    pub oom_killed: bool = false,
+    pub restart_count: u64 = 0,
+    pub autoheal_enabled: bool = true,
+    pub is_self: bool = false,
+}
+
+/// Decision emitted by `evaluate_watchdog` for the runtime executor.
+@derive(Eq, Show)
+pub enum WatchdogAction {
+    Healthy,
+    WaitBackoff { retry_at: i64, reason: str },
+    AutoRestart { attempt: u64, backoff_secs: u64, reason: str },
+    DelayedRollback { old_image_id: str, reason: str },
+    CircuitOpenEscalate { failures_in_window: u64, reason: str },
+    CleanupSoakedImage { old_image_id: str },
+}
+
+/// Plan for recovering a container left behind mid-update (`<orig>.bloodtower-old-<short>`).
+@derive(Eq, Show)
+pub enum OrphanPlan {
+    RestoreBackup { backup_id: str, original_name: str, broken_primary_id: Option<str> },
+    RemoveStaleBackup { backup_id: str, original_name: str },
+}
+
+/// Escalation payload delivered to an optional signed webhook.
+@derive(Eq, Show)
+pub struct EscalationIncident {
+    pub event_type: str,
+    pub severity: str,
+    pub container: str,
+    pub container_id: str,
+    pub image: str,
+    pub old_digest: str = "",
+    pub new_digest: str = "",
+    pub reason: str,
+    pub exit_code: i64 = 0,
+    pub oom_killed: bool = false,
+    pub health_status: str = "",
+    pub health_log: str = "",
+    pub rollback_status: str = "",
+    pub compose_project: str = "",
+    pub compose_service: str = "",
+    pub logs_tail: str = "",
+    pub timestamp: i64 = 0,
+}
+
+/// Exponential restart backoff: 30s, 60s, 120s, 240s, capped at 300s.
+pub fn compute_backoff_secs(attempt: u64) -> u64 {
+    if attempt == 0 {
+        return 30
+    }
+    let shift = attempt - 1
+    if shift >= 4 {
+        return 300
+    }
+    let secs = 30 * (1u64 << shift)
+    if secs > 300 { 300 } else { secs }
+}
+
+/// Evaluate one watchdog tick for a container and mutate its restart record.
+pub fn evaluate_watchdog(
+    snap: ContainerHealthSnapshot,
+    soak: Option<SoakRecord>,
+    mut rec: RestartRecord,
+    now_secs: i64,
+    max_restarts: u64,
+    window_secs: u64,
+) -> WatchdogAction {
+    // Prune restart timestamps strictly older than the rolling window.
+    let cutoff = now_secs - window_secs.to_i64()
+    let kept: Vec<i64> = Vec.with_capacity(rec.timestamps.len())
+    for i in 0..rec.timestamps.len() {
+        let ts = rec.timestamps[i]
+        if ts >= cutoff {
+            kept.push(ts)
+        }
+    }
+    rec.timestamps = kept
+
+    let broken = false
+    let reason = ""
+    if snap.health_status is .Some(h) {
+        if std.text.ascii_lower_str(h) == "unhealthy" {
+            broken = true
+            reason = "healthcheck unhealthy"
+        }
+    }
+    if !broken && snap.oom_killed && !snap.running {
+        broken = true
+        reason = "OOMKilled (exit ${snap.exit_code})"
+    }
+    if !broken && std.text.ascii_lower_str(snap.state_status) == "restarting" {
+        broken = true
+        reason = "crash-looping (restarting)"
+    }
+    if !broken && !snap.running && snap.exit_code != 0 && std.text.ascii_lower_str(snap.state_status) == "exited" {
+        broken = true
+        reason = "exited with code ${snap.exit_code}"
+    }
+
+    if !broken {
+        if snap.running {
+            if soak is .Some(sk) {
+                if now_secs >= sk.soak_until {
+                    return WatchdogAction.CleanupSoakedImage { old_image_id: sk.old_image_id.clone() }
+                }
+            }
+            if rec.timestamps.is_empty() {
+                rec.escalated = false
+            }
+        }
+        return WatchdogAction.Healthy
+    }
+
+    // Never let the watchdog restart BloodTower itself.
+    if snap.is_self {
+        return WatchdogAction.Healthy
+    }
+
+    // Delayed post-update rollback takes precedence while inside the soak window.
+    if soak is .Some(sk) {
+        if now_secs < sk.soak_until && !sk.old_image_id.is_empty() && sk.old_image_id != sk.new_image_id {
+            return WatchdogAction.DelayedRollback {
+                old_image_id: sk.old_image_id.clone(),
+                reason: reason.clone(),
+            }
+        }
+    }
+
+    if !snap.autoheal_enabled {
+        return WatchdogAction.Healthy
+    }
+
+    if rec.circuit_open_until > now_secs {
+        return WatchdogAction.WaitBackoff {
+            retry_at: rec.circuit_open_until,
+            reason: "circuit breaker open",
+        }
+    }
+
+    if rec.timestamps.len() >= max_restarts {
+        rec.circuit_open_until = now_secs + window_secs.to_i64()
+        rec.escalated = true
+        return WatchdogAction.CircuitOpenEscalate {
+            failures_in_window: rec.timestamps.len(),
+            reason,
+        }
+    }
+
+    // First heal is immediate (0s), subsequent attempts use exponential backoff.
+    let backoff: u64 = if rec.timestamps.len() == 0 {
+        0
+    } else {
+        compute_backoff_secs(rec.timestamps.len())
+    }
+    if rec.last_attempt_at > 0 && now_secs < rec.last_attempt_at + backoff.to_i64() {
+        return WatchdogAction.WaitBackoff {
+            retry_at: rec.last_attempt_at + backoff.to_i64(),
+            reason,
+        }
+    }
+
+    rec.timestamps.push(now_secs)
+    rec.last_attempt_at = now_secs
+    WatchdogAction.AutoRestart {
+        attempt: rec.timestamps.len(),
+        backoff_secs: compute_backoff_secs(rec.timestamps.len()),
+        reason,
+    }
+}
+
+/// Parse `<orig>.bloodtower-old-<short>` back to `<orig>`.
+pub fn parse_backup_original_name(name: str) -> Option<str> {
+    let norm = bloodtower_core.normalize_container_name(name)
+    let marker = ".bloodtower-old-"
+    let find_res = try norm.find(marker)
+    if find_res is .Ok(idx) {
+        let suffix_start = idx + marker.len()
+        if idx > 0 && suffix_start < norm.len() {
+            let prefix: view str = norm[0..idx]
+            return .Some(prefix.to_owned())
+        }
+    }
+    .None
+}
+
+/// Plan startup recovery for orphaned update backups and stale backups.
+pub fn plan_orphan_recovery(containers: [bloodtower_core.config.ContainerSummary]) -> Vec<OrphanPlan> {
+    let plans: Vec<OrphanPlan> = Vec.with_capacity(containers.len())
+    for i in 0..containers.len() {
+        let backup = containers[i]
+        let backup_norm = bloodtower_core.normalize_container_name(backup.name)
+        let orig_opt = parse_backup_original_name(backup_norm)
+        let .Some(original_name) = orig_opt else {
+            continue
+        }
+        let sibling_idx: Option<u64> = .None
+        for j in 0..containers.len() {
+            if j == i { continue }
+            let cand_norm = bloodtower_core.normalize_container_name(containers[j].name)
+            if cand_norm == original_name {
+                sibling_idx = .Some(j)
+                break
+            }
+        }
+        if sibling_idx is .Some(si) {
+            let sibling = containers[si]
+            if std.text.ascii_lower_str(sibling.state) == "running" {
+                plans.push(OrphanPlan.RemoveStaleBackup {
+                    backup_id: backup.id.clone(),
+                    original_name,
+                })
+            } else {
+                plans.push(OrphanPlan.RestoreBackup {
+                    backup_id: backup.id.clone(),
+                    original_name,
+                    broken_primary_id: .Some(sibling.id.clone()),
+                })
+            }
+        } else {
+            plans.push(OrphanPlan.RestoreBackup {
+                backup_id: backup.id.clone(),
+                original_name,
+                broken_primary_id: .None,
+            })
+        }
+    }
+    plans
+}
+
+/// Find non-self containers sharing a parent container's network namespace.
+pub fn find_network_dependents(
+    containers: [bloodtower_core.config.ContainerSummary],
+    parent_id: str,
+    parent_name: str,
+) -> Vec<bloodtower_core.config.ContainerSummary> {
+    let out: Vec<bloodtower_core.config.ContainerSummary> = Vec.with_capacity(containers.len())
+    let pid = parent_id.trim()
+    let pshort = bloodtower_core.short_id(pid)
+    let pname = bloodtower_core.normalize_container_name(parent_name)
+    for i in 0..containers.len() {
+        let c = containers[i]
+        if c.is_self || (!pid.is_empty() && c.id == pid) {
+            continue
+        }
+        let mode = c.network_mode.trim()
+        if !mode.starts_with("container:") {
+            continue
+        }
+        let target_v: view str = mode[10..]
+        let target = target_v.to_owned().trim()
+        if target.is_empty() {
+            continue
+        }
+        let matched = (!pid.is_empty() && target == pid)
+            || (!pshort.is_empty() && target == pshort)
+            || (!pname.is_empty() && bloodtower_core.normalize_container_name(target) == pname)
+        if matched {
+            out.push(c.clone())
+        }
+    }
+    out
+}
+
+/// Serialize an escalation incident as clean, valid JSON.
+pub fn build_escalation_json(inc: EscalationIncident) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"event_type\":\"")
+    out.push_str(bloodtower_core.json_escape(inc.event_type))
+    out.push_str("\",\"severity\":\"")
+    out.push_str(bloodtower_core.json_escape(inc.severity))
+    out.push_str("\",\"container\":\"")
+    out.push_str(bloodtower_core.json_escape(inc.container))
+    out.push_str("\",\"container_id\":\"")
+    out.push_str(bloodtower_core.json_escape(inc.container_id))
+    out.push_str("\",\"image\":\"")
+    out.push_str(bloodtower_core.json_escape(inc.image))
+    out.push_str("\",\"old_digest\":\"")
+    out.push_str(bloodtower_core.json_escape(inc.old_digest))
+    out.push_str("\",\"new_digest\":\"")
+    out.push_str(bloodtower_core.json_escape(inc.new_digest))
+    out.push_str("\",\"reason\":\"")
+    out.push_str(bloodtower_core.json_escape(inc.reason))
+    out.push_str("\",\"exit_code\":")
+    out.push_i64(inc.exit_code)
+    out.push_str(",\"oom_killed\":")
+    out.push_str(if inc.oom_killed { "true" } else { "false" })
+    out.push_str(",\"health_status\":\"")
+    out.push_str(bloodtower_core.json_escape(inc.health_status))
+    out.push_str("\",\"health_log\":\"")
+    out.push_str(bloodtower_core.json_escape(inc.health_log))
+    out.push_str("\",\"rollback_status\":\"")
+    out.push_str(bloodtower_core.json_escape(inc.rollback_status))
+    out.push_str("\",\"compose_project\":\"")
+    out.push_str(bloodtower_core.json_escape(inc.compose_project))
+    out.push_str("\",\"compose_service\":\"")
+    out.push_str(bloodtower_core.json_escape(inc.compose_service))
+    out.push_str("\",\"logs_tail\":\"")
+    out.push_str(bloodtower_core.json_escape(inc.logs_tail))
+    out.push_str("\",\"timestamp\":")
+    out.push_i64(inc.timestamp)
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+/// Compute `sha256=<hex>` HMAC-SHA256 header for an escalation webhook body.
+pub fn sign_hmac_sha256_header(secret: str, body: str) -> str {
+    let m = std.crypto.HmacSha256.new(std.bytes.of_str(secret))
+    std.crypto.HmacSha256.update(mut m, std.bytes.of_str(body))
+    let digest = std.crypto.HmacSha256.finish(mut m)
+    "sha256=${std.enc.hex_str(digest)}"
+}

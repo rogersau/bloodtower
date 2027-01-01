@@ -51,7 +51,8 @@ needs { std.sys.Host, http.Client } {
 }
 
 /// Run the full BloodTower daemon: built-in Web UI/API on `cfg.bind_addr:cfg.port` +
-/// scheduled cron/interval watcher + manual `/api/run` trigger + graceful shutdown.
+/// scheduled cron/interval watcher + manual/container commands + watchdog auto-heal +
+/// soak delayed rollback + signed escalation webhook + graceful shutdown.
 pub fn run_daemon(
     cfg: bloodtower_core.config.TowerConfig,
     move sig_watcher: Option<std.sys.SignalWatcher>,
@@ -87,7 +88,18 @@ needs { std.sys.Host, std.tasks.Tasks, http.Client } {
     let self_hint = bloodtower.runner.detect_self_container_hint()
     let client = bloodtower.docker_unix.DockerClient.new(cfg.socket_path)
     let docker_ok = client.ping()
+
+    // Startup recovery for orphaned update backups before serving or scanning.
+    let orphan_actions = bloodtower.runner.run_orphan_recovery(client, self_hint)
+    for i in 0..orphan_actions.len() {
+        std.sys.Stdio.eprintln("bloodtower: orphan recovery: ${orphan_actions[i]}")
+    }
+
+    // Reload persisted post-update soak records so delayed rollback survives restarts.
+    let soaks: Vec<bloodtower_core.recovery.SoakRecord> = load_persisted_soaks(cfg.db_path)
+
     let next_run = compute_next_run_epoch(cfg, now0)
+    let next_watchdog = now0 + cfg.watchdog_interval_secs.to_i64()
 
     let init_st = bloodtower.runner.TowerRuntimeState {
         started_at: now0,
@@ -99,6 +111,10 @@ needs { std.sys.Host, std.tasks.Tasks, http.Client } {
         label_enable: cfg.label_enable,
         cleanup: cfg.cleanup,
         next_run_epoch: next_run,
+        autoheal_enabled: cfg.autoheal,
+        soak_secs: cfg.soak_secs,
+        active_soaks: soaks.len(),
+        escalation_configured: cfg.escalation_webhook_url.is_some(),
     }
     let shared_state = std.sync.Shared.new_mutex(move init_st)
     defer std.sync.Shared.release_mutex(move shared_state)
@@ -106,13 +122,16 @@ needs { std.sys.Host, std.tasks.Tasks, http.Client } {
     let stop = std.sync.Shared.new_atomic(false)
     defer std.sync.Shared.release_atomic(move stop)
 
-    let run_ch: std.sync.Channel<bloodtower.web.RunTrigger> = std.sync.Channel.new(2)
-    defer std.sync.Channel.release(move run_ch)
+    let cmd_ch: std.sync.Channel<bloodtower.web.DaemonCommand> = std.sync.Channel.new(16)
+    defer std.sync.Channel.release(move cmd_ch)
+
+    let log_broker = std.sync.Shared.new_mutex(bloodtower.web.LogBroker {})
+    defer std.sync.Shared.release_mutex(move log_broker)
 
     // Initial non-mutating container inventory scan for the dashboard.
     refresh_inventory(cfg, client, self_hint, shared_state)
 
-    std.sys.Stdio.eprintln("bloodtower v${bloodtower_core.VERSION} listening on http://${cfg.bind_addr}:${cfg.port} (socket=${cfg.socket_path}, schedule=${sched_disp}, tz=${cfg.tz}, dry_run=${cfg.monitor_only}, label_enable=${cfg.label_enable}, cleanup=${cfg.cleanup})")
+    std.sys.Stdio.eprintln("bloodtower v${bloodtower_core.VERSION} listening on http://${cfg.bind_addr}:${cfg.port} (socket=${cfg.socket_path}, schedule=${sched_disp}, tz=${cfg.tz}, dry_run=${cfg.monitor_only}, label_enable=${cfg.label_enable}, cleanup=${cfg.cleanup}, autoheal=${cfg.autoheal}, soak=${cfg.soak_secs}s, escalation=${cfg.escalation_webhook_url.is_some()})")
 
     scope {
         // Background task: Built-in Web UI & JSON API (`http.App`, shareable services only).
@@ -121,15 +140,17 @@ needs { std.sys.Host, std.tasks.Tasks, http.Client } {
             defer std.sync.Shared.release_mutex(move s)
             let st = stop.share()
             defer std.sync.Shared.release_atomic(move st)
-            let sink = run_ch.sink()
+            let sink = cmd_ch.sink()
             defer std.sync.Sink.release(move sink)
+            let broker = log_broker.share()
+            defer std.sync.Shared.release_mutex(move broker)
             let db_for_web = cfg.db_path.clone()
             let opts = http.ServeOptions {
                 addr: http.ANY_ADDR,
                 tick_ms: .Some(500),
                 drain_ms: 1500,
             }
-            provide { bloodtower.web.TowerApp(s, db_for_web, sink) } {
+            provide { bloodtower.web.TowerApp(s, db_for_web, sink, broker) } {
                 try {
                     http.serve_on(listener, opts) { _ms =>
                         if stop_requested(st) { http.TickAction.Stop } else { http.TickAction.Continue }
@@ -141,12 +162,14 @@ needs { std.sys.Host, std.tasks.Tasks, http.Client } {
             }
         }
 
-        // Main thread: Signal polling + Cron scheduler + Docker Unix socket update execution.
+        // Main thread: Signal polling + Web log broker + manual/container commands +
+        // Cron scheduler + Watchdog auto-heal/soak rollback + escalation webhooks.
         let next_fire = next_run
+        let restart_map: Map<str, bloodtower_core.recovery.RestartRecord> = Map.new()
         while !stop_requested(stop) {
             if sig_watcher is .Some(w) {
                 let sig_opt: Option<std.sys.Signal> = try {
-                    std.sys.Signals.wait(w, .Some(250_000_000))?
+                    std.sys.Signals.wait(w, .Some(100_000_000))?
                 } catch {
                     std.sys.IoError { .. } => .None,
                 }
@@ -156,45 +179,68 @@ needs { std.sys.Host, std.tasks.Tasks, http.Client } {
                     break
                 }
             } else {
-                std.sys.Clock.sleep(std.time.millis(250))
+                std.sys.Clock.sleep(std.time.millis(100))
             }
 
-            let trigger_opt: Option<(str, bool)> = match run_ch.try_recv() {
-                .Ok(req) => .Some(("manual", req.dry_run)),
-                .Err(_) => {
-                    let now = bloodtower.runner.now_unix_secs()
-                    match next_fire {
-                        .Some(nf) => if now >= nf { .Some(("schedule", cfg.monitor_only)) } else { .None },
-                        .None => .None,
+            // Service any pending Web UI log fetch request from the main thread.
+            service_log_broker(client, log_broker)
+
+            // Drain and execute queued Web UI / API commands.
+            loop {
+                match cmd_ch.try_recv() {
+                    .Ok(cmd) => {
+                        handle_command(cfg, client, self_hint, cmd, mut soaks, shared_state)
                     }
+                    .Err(_) => break,
                 }
             }
 
-            if trigger_opt is .Some((trig_kind, want_dry)) {
-                std.sync.Shared.with_mutex(shared_state) { state =>
-                    state.running_cycle = true
-                }
-                let res = bloodtower.runner.execute_cycle(
+            // Scheduled cron / interval update cycle.
+            let now = bloodtower.runner.now_unix_secs()
+            let run_schedule = match next_fire {
+                .Some(nf) => now >= nf,
+                .None => false,
+            }
+            if run_schedule {
+                execute_cycle_and_record(
                     cfg,
                     client,
-                    trig_kind,
-                    want_dry,
+                    "schedule",
+                    cfg.monitor_only,
                     self_hint,
+                    mut soaks,
+                    shared_state,
+                )
+                let now_after = bloodtower.runner.now_unix_secs()
+                next_fire = compute_next_run_epoch(cfg, now_after)
+                Shared.with_mutex(shared_state) { st =>
+                    st.next_run_epoch = next_fire
+                }
+            }
+
+            // Periodic watchdog tick (auto-heal + soak delayed rollback + escalation).
+            let now_w = bloodtower.runner.now_unix_secs()
+            if (cfg.autoheal || !soaks.is_empty()) && now_w >= next_watchdog {
+                let old_soaks = soaks.clone()
+                let tick = bloodtower.runner.run_watchdog_tick(
+                    cfg,
+                    client,
+                    self_hint,
+                    mut restart_map,
+                    mut soaks,
                     500,
                 )
-                persist_and_notify(cfg, res)
+                sync_soaks_db(cfg, old_soaks, soaks)
+                persist_and_escalate_incidents(cfg, tick.incidents, shared_state)
                 let now_after = bloodtower.runner.now_unix_secs()
-                if trig_kind == "schedule" {
-                    next_fire = compute_next_run_epoch(cfg, now_after)
-                }
+                next_watchdog = now_after + cfg.watchdog_interval_secs.to_i64()
                 let ok_now = client.ping()
-                std.sync.Shared.with_mutex(shared_state) { state =>
-                    state.running_cycle = false
-                    state.docker_connected = ok_now
-                    state.last_run = .Some(res.run.clone())
-                    state.managed = res.managed.clone()
-                    state.last_error = res.run.error.clone()
-                    state.next_run_epoch = next_fire
+                let active = soaks.len()
+                Shared.with_mutex(shared_state) { st =>
+                    st.watchdog_restarts_total += tick.restarts
+                    st.delayed_rollbacks_total += tick.rollbacks
+                    st.active_soaks = active
+                    st.docker_connected = ok_now
                 }
             }
         }
@@ -214,6 +260,362 @@ priv fn close_signal_watcher_opt(move w_opt: Option<std.sys.SignalWatcher>) need
                 std.sys.Stdio.eprintln("bloodtower: close signal watcher error (${kind})")
             }
         }
+    }
+}
+
+priv fn service_log_broker(
+    client: bloodtower.docker_unix.DockerClient,
+    log_broker: std.sync.Shared<std.sync.Mutex<bloodtower.web.LogBroker>>,
+) needs { std.sys.Unix, std.sys.Net } {
+    let pending: Option<(u64, str, u64)> = Shared.with_mutex(log_broker) { b =>
+        if b.req_seq != b.resp_seq {
+            .Some((b.req_seq, b.container_id.clone(), b.tail))
+        } else {
+            .None
+        }
+    }
+    if pending is .Some((seq, cid, tail)) {
+        let res = try client.fetch_container_logs(cid, tail)
+        match res {
+            .Ok(text) => {
+                Shared.with_mutex(log_broker) { b =>
+                    if b.req_seq == seq {
+                        b.resp_seq = seq
+                        b.ok = true
+                        b.text = text.clone()
+                    }
+                }
+            }
+            .Err(err) => {
+                let msg = err.describe()
+                Shared.with_mutex(log_broker) { b =>
+                    if b.req_seq == seq {
+                        b.resp_seq = seq
+                        b.ok = false
+                        b.text = msg.clone()
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn handle_command(
+    cfg: bloodtower_core.config.TowerConfig,
+    client: bloodtower.docker_unix.DockerClient,
+    self_hint: str,
+    cmd: bloodtower.web.DaemonCommand,
+    mut soaks: Vec<bloodtower_core.recovery.SoakRecord>,
+    shared_state: std.sync.Shared<std.sync.Mutex<bloodtower.runner.TowerRuntimeState>>,
+) needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.Client } {
+    match cmd {
+        bloodtower.web.DaemonCommand.RunCycle { dry_run } => {
+            execute_cycle_and_record(
+                cfg,
+                client,
+                "manual",
+                dry_run,
+                self_hint,
+                mut soaks,
+                shared_state,
+            )
+        }
+        bloodtower.web.DaemonCommand.UpdateContainer { name, dry_run } => {
+            Shared.with_mutex(shared_state) { st => st.running_cycle = true }
+            let res = bloodtower.runner.update_single_by_name(
+                cfg,
+                client,
+                name,
+                dry_run,
+                self_hint,
+                500,
+            )
+            persist_and_notify(cfg, res)
+            merge_soaks(mut soaks, res.soak_records)
+            persist_and_escalate_incidents(cfg, res.incidents, shared_state)
+            refresh_inventory(cfg, client, self_hint, shared_state)
+            let active = soaks.len()
+            Shared.with_mutex(shared_state) { st =>
+                st.running_cycle = false
+                st.last_run = .Some(res.run.clone())
+                st.last_error = res.run.error.clone()
+                st.active_soaks = active
+            }
+        }
+        bloodtower.web.DaemonCommand.RestartContainer { id } => {
+            match bloodtower.runner.restart_container_by_id(client, id, cfg.stop_timeout_secs) {
+                .Ok(msg) => std.sys.Stdio.eprintln("bloodtower: ${msg}"),
+                .Err(err) => std.sys.Stdio.eprintln("bloodtower: restart '${id}' failed: ${err}"),
+            }
+            refresh_inventory(cfg, client, self_hint, shared_state)
+        }
+        bloodtower.web.DaemonCommand.RollbackContainer { name } => {
+            let target = bloodtower_core.normalize_container_name(name)
+            let idx_opt = find_soak_idx(soaks, target)
+            if idx_opt is .Some(idx) {
+                let sk = soaks[idx].clone()
+                let now = bloodtower.runner.now_unix_secs()
+                let rb_res = bloodtower.runner.rollback_container_to_image(
+                    client,
+                    sk.container_id,
+                    sk.old_image_id,
+                    cfg.stop_timeout_secs,
+                    cfg.health_timeout_secs,
+                    500,
+                )
+                let rb_status = ""
+                let reason = ""
+                match rb_res {
+                    .Ok(msg) => {
+                        rb_status = "rolled_back"
+                        reason = "manual rollback: ${msg}"
+                        std.sys.Stdio.eprintln("bloodtower: ${msg}")
+                    }
+                    .Err(err) => {
+                        rb_status = "failed"
+                        reason = "manual rollback failed: ${err}"
+                        std.sys.Stdio.eprintln("bloodtower: manual rollback [${sk.container_name}] failed: ${err}")
+                    }
+                }
+                remove_soak_at(mut soaks, idx)
+                delete_persisted_soak(cfg, sk.container_name)
+                let inc = client.capture_incident(
+                    "manual_rollback",
+                    "warning",
+                    sk.container_id,
+                    sk.container_name.clone(),
+                    sk.image_ref.clone(),
+                    sk.old_image_id.clone(),
+                    sk.new_image_id.clone(),
+                    reason.clone(),
+                    rb_status.clone(),
+                    now,
+                )
+                persist_and_escalate_incidents(cfg, [inc], shared_state)
+                let active = soaks.len()
+                Shared.with_mutex(shared_state) { st =>
+                    st.active_soaks = active
+                }
+                refresh_inventory(cfg, client, self_hint, shared_state)
+            } else {
+                std.sys.Stdio.eprintln("bloodtower: rollback requested for '${name}' but no active soak record found")
+            }
+        }
+        bloodtower.web.DaemonCommand.TestEscalation => {
+            let now = bloodtower.runner.now_unix_secs()
+            let inc = bloodtower_core.recovery.EscalationIncident {
+                event_type: "test_escalation",
+                severity: "info",
+                container: "bloodtower",
+                container_id: "",
+                image: "bloodtower:${bloodtower_core.VERSION}",
+                reason: "Manual test escalation triggered from BloodTower API/UI",
+                rollback_status: "test",
+                timestamp: now,
+            }
+            persist_and_escalate_incidents(cfg, [inc], shared_state)
+        }
+    }
+}
+
+priv fn execute_cycle_and_record(
+    cfg: bloodtower_core.config.TowerConfig,
+    client: bloodtower.docker_unix.DockerClient,
+    trigger: str,
+    dry_run: bool,
+    self_hint: str,
+    mut soaks: Vec<bloodtower_core.recovery.SoakRecord>,
+    shared_state: std.sync.Shared<std.sync.Mutex<bloodtower.runner.TowerRuntimeState>>,
+) needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.Client } {
+    Shared.with_mutex(shared_state) { st => st.running_cycle = true }
+    let res = bloodtower.runner.execute_cycle_full(
+        cfg,
+        client,
+        trigger,
+        dry_run,
+        self_hint,
+        500,
+        cfg.soak_secs > 0,
+    )
+    persist_and_notify(cfg, res)
+    merge_soaks(mut soaks, res.soak_records)
+    persist_and_escalate_incidents(cfg, res.incidents, shared_state)
+    let ok_now = client.ping()
+    let active = soaks.len()
+    Shared.with_mutex(shared_state) { st =>
+        st.running_cycle = false
+        st.docker_connected = ok_now
+        st.last_run = .Some(res.run.clone())
+        st.managed = res.true_managed.clone()
+        st.last_error = res.run.error.clone()
+        st.active_soaks = active
+    }
+}
+
+priv fn persist_and_escalate_incidents(
+    cfg: bloodtower_core.config.TowerConfig,
+    incidents: [bloodtower_core.recovery.EscalationIncident],
+    shared_state: std.sync.Shared<std.sync.Mutex<bloodtower.runner.TowerRuntimeState>>,
+) needs { std.sys.Fs, std.sys.Stdio, http.Client } {
+    for i in 0..incidents.len() {
+        let inc = incidents[i]
+        let escalated = false
+        let result_str = "not configured"
+        if cfg.escalation_webhook_url is .Some(url) {
+            match bloodtower.notify.send_escalation_webhook(url, cfg.escalation_secret, inc, 10000) {
+                .Ok(()) => {
+                    escalated = true
+                    result_str = "ok"
+                    Shared.with_mutex(shared_state) { st =>
+                        st.escalations_sent += 1
+                    }
+                }
+                .Err(err) => {
+                    result_str = "failed: ${err}"
+                    std.sys.Stdio.eprintln("bloodtower: escalation webhook [${inc.event_type}/${inc.container}] failed: ${err}")
+                }
+            }
+        }
+        if !cfg.db_path.is_empty() {
+            match (try bloodtower.history.HistoryStore.open(cfg.db_path)) {
+                .Ok(store) => {
+                    defer bloodtower.history.HistoryStore.close(move store)
+                    let rec = bloodtower.history.IncidentRecord {
+                        timestamp: inc.timestamp,
+                        event_type: inc.event_type.clone(),
+                        severity: inc.severity.clone(),
+                        container_name: inc.container.clone(),
+                        container_id: inc.container_id.clone(),
+                        image: inc.image.clone(),
+                        reason: inc.reason.clone(),
+                        rollback_status: inc.rollback_status.clone(),
+                        escalated,
+                        escalation_result: result_str.clone(),
+                        logs_tail: inc.logs_tail.clone(),
+                    }
+                    if (try store.insert_incident(rec)) is .Err(err) {
+                        std.sys.Stdio.eprintln("bloodtower: incident history write failed: ${err}")
+                    }
+                }
+                .Err(err) => std.sys.Stdio.eprintln("bloodtower: incident history open '${cfg.db_path}' failed: ${err}"),
+            }
+        }
+    }
+}
+
+priv fn load_persisted_soaks(db_path: str) -> Vec<bloodtower_core.recovery.SoakRecord>
+needs { std.sys.Fs, std.sys.Stdio } {
+    if db_path.is_empty() {
+        return []
+    }
+    match (try bloodtower.history.HistoryStore.open(db_path)) {
+        .Ok(store) => {
+            defer bloodtower.history.HistoryStore.close(move store)
+            match (try store.list_soaks()) {
+                .Ok(list) => list,
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("bloodtower: load soak records failed: ${err}")
+                    []
+                }
+            }
+        }
+        .Err(err) => {
+            std.sys.Stdio.eprintln("bloodtower: open soak history '${db_path}' failed: ${err}")
+            []
+        }
+    }
+}
+
+priv fn merge_soaks(
+    mut soaks: Vec<bloodtower_core.recovery.SoakRecord>,
+    incoming: [bloodtower_core.recovery.SoakRecord],
+) {
+    for i in 0..incoming.len() {
+        let rec = incoming[i]
+        let idx_opt = find_soak_idx(soaks, rec.container_name)
+        if idx_opt is .Some(idx) {
+            soaks[idx] = rec.clone()
+        } else {
+            soaks.push(rec.clone())
+        }
+    }
+}
+
+priv fn find_soak_idx(
+    soaks: [bloodtower_core.recovery.SoakRecord],
+    name: str,
+) -> Option<u64> {
+    for i in 0..soaks.len() {
+        if soaks[i].container_name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn remove_soak_at(mut soaks: Vec<bloodtower_core.recovery.SoakRecord>, idx: u64) needs { std.sys.Stdio } {
+    if idx < soaks.len() {
+        match (try soaks.remove(idx)) {
+            .Ok(_) => {}
+            .Err(_) => std.sys.Stdio.eprintln("bloodtower: failed to remove soak record from memory"),
+        }
+    }
+}
+
+priv fn contains_soak_name(
+    soaks: [bloodtower_core.recovery.SoakRecord],
+    name: str,
+) -> bool {
+    for i in 0..soaks.len() {
+        if soaks[i].container_name == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sync_soaks_db(
+    cfg: bloodtower_core.config.TowerConfig,
+    old_soaks: [bloodtower_core.recovery.SoakRecord],
+    new_soaks: [bloodtower_core.recovery.SoakRecord],
+) needs { std.sys.Fs, std.sys.Stdio } {
+    if cfg.db_path.is_empty() {
+        return
+    }
+    match (try bloodtower.history.HistoryStore.open(cfg.db_path)) {
+        .Ok(store) => {
+            defer bloodtower.history.HistoryStore.close(move store)
+            for i in 0..new_soaks.len() {
+                if (try store.upsert_soak(new_soaks[i].clone())) is .Err(err) {
+                    std.sys.Stdio.eprintln("bloodtower: soak persist failed: ${err}")
+                }
+            }
+            for i in 0..old_soaks.len() {
+                let old_name = old_soaks[i].container_name.clone()
+                if !contains_soak_name(new_soaks, old_name) {
+                    if (try store.delete_soak(old_name)) is .Err(err) {
+                        std.sys.Stdio.eprintln("bloodtower: soak delete failed: ${err}")
+                    }
+                }
+            }
+        }
+        .Err(err) => std.sys.Stdio.eprintln("bloodtower: soak history open '${cfg.db_path}' failed: ${err}"),
+    }
+}
+
+priv fn delete_persisted_soak(cfg: bloodtower_core.config.TowerConfig, container_name: str)
+needs { std.sys.Fs, std.sys.Stdio } {
+    if cfg.db_path.is_empty() {
+        return
+    }
+    match (try bloodtower.history.HistoryStore.open(cfg.db_path)) {
+        .Ok(store) => {
+            defer bloodtower.history.HistoryStore.close(move store)
+            if (try store.delete_soak(container_name)) is .Err(err) {
+                std.sys.Stdio.eprintln("bloodtower: soak delete failed: ${err}")
+            }
+        }
+        .Err(err) => std.sys.Stdio.eprintln("bloodtower: soak history open '${cfg.db_path}' failed: ${err}"),
     }
 }
 
@@ -281,6 +683,11 @@ priv fn persist_and_notify(
                         }
                     }
                     .Err(err) => std.sys.Stdio.eprintln("bloodtower: history write failed: ${err}"),
+                }
+                for i in 0..res.soak_records.len() {
+                    if (try store.upsert_soak(res.soak_records[i].clone())) is .Err(err) {
+                        std.sys.Stdio.eprintln("bloodtower: soak persist failed: ${err}")
+                    }
                 }
             }
             .Err(err) => std.sys.Stdio.eprintln("bloodtower: history open '${cfg.db_path}' failed: ${err}"),

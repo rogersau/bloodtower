@@ -22,6 +22,12 @@ pub struct CliArgs {
     pub include_stopped: Option<bool> = .None,
     pub revive_stopped: Option<bool> = .None,
     pub webhook_url: Option<str> = .None,
+    pub no_autoheal: bool = false,
+    pub watchdog_interval_secs: Option<u64> = .None,
+    pub soak_secs: Option<u64> = .None,
+    pub max_restarts: Option<u64> = .None,
+    pub escalation_webhook_url: Option<str> = .None,
+    pub escalation_secret: Option<str> = .None,
     pub targets: Vec<str> = [],
 }
 
@@ -117,6 +123,58 @@ pub fn parse_cli_args(args: [str]) -> CliArgs fails { CliError } {
             i += 2
             continue
         }
+        if arg == "--no-autoheal" {
+            out.no_autoheal = true
+            i += 1
+            continue
+        }
+        if arg == "--watchdog-interval" {
+            let v = next_val(args, i, arg)?
+            let .Some(secs) = bloodtower_core.config.parse_duration_secs(v) else {
+                fail CliError.InvalidArgument { msg: "invalid duration '${v}' for ${arg}" }
+            }
+            if secs == 0 {
+                fail CliError.InvalidArgument { msg: "${arg} must be greater than 0" }
+            }
+            out.watchdog_interval_secs = .Some(secs)
+            i += 2
+            continue
+        }
+        if arg == "--soak-secs" {
+            let v = next_val(args, i, arg)?
+            let .Some(secs) = bloodtower_core.config.parse_duration_secs(v) else {
+                fail CliError.InvalidArgument { msg: "invalid duration '${v}' for ${arg}" }
+            }
+            out.soak_secs = .Some(secs)
+            i += 2
+            continue
+        }
+        if arg == "--max-restarts" {
+            let v = next_val(args, i, arg)?
+            let n: Option<u64> = try {
+                .Some(std.num.parse_u64(v.trim())?)
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => .None,
+            }
+            let .Some(nval) = n else {
+                fail CliError.InvalidArgument { msg: "invalid number '${v}' for ${arg}" }
+            }
+            out.max_restarts = .Some(nval)
+            i += 2
+            continue
+        }
+        if arg == "--escalation-webhook" {
+            let v = next_val(args, i, arg)?
+            out.escalation_webhook_url = .Some(v)
+            i += 2
+            continue
+        }
+        if arg == "--escalation-secret" {
+            let v = next_val(args, i, arg)?
+            out.escalation_secret = .Some(v)
+            i += 2
+            continue
+        }
         if arg.starts_with("-") {
             fail CliError.InvalidArgument { msg: "unknown flag '${arg}'" }
         }
@@ -141,6 +199,12 @@ pub fn apply_cli_overrides(mut cfg: bloodtower_core.config.TowerConfig, cli: Cli
     if cli.include_stopped is .Some(v) { cfg.include_stopped = v }
     if cli.revive_stopped is .Some(v) { cfg.revive_stopped = v }
     if cli.webhook_url is .Some(v) { cfg.webhook_url = .Some(v.clone()) }
+    if cli.no_autoheal { cfg.autoheal = false }
+    if cli.watchdog_interval_secs is .Some(v) { cfg.watchdog_interval_secs = v }
+    if cli.soak_secs is .Some(v) { cfg.soak_secs = v }
+    if cli.max_restarts is .Some(v) { cfg.max_restarts = v }
+    if cli.escalation_webhook_url is .Some(v) { cfg.escalation_webhook_url = .Some(v.clone()) }
+    if cli.escalation_secret is .Some(v) { cfg.escalation_secret = .Some(v.clone()) }
     if !cli.targets.is_empty() { cfg.target_containers = cli.targets.clone() }
 }
 
@@ -195,6 +259,21 @@ priv fn collect_env_map() -> Map<str, str> needs { std.sys.Env } {
     ]
     for i in 0..extra_keys.len() {
         let k = extra_keys[i]
+        if std.sys.Env.var(k) is .Some(v) {
+            m.insert(k.clone(), move v)
+        }
+    }
+    let recovery_keys: [str; 7] = [
+        "BLOODTOWER_AUTOHEAL",
+        "BLOODTOWER_WATCHDOG_INTERVAL",
+        "BLOODTOWER_MAX_RESTARTS",
+        "BLOODTOWER_RESTART_WINDOW",
+        "BLOODTOWER_SOAK_SECONDS",
+        "BLOODTOWER_ESCALATION_WEBHOOK_URL",
+        "BLOODTOWER_ESCALATION_SECRET",
+    ]
+    for i in 0..recovery_keys.len() {
+        let k = recovery_keys[i]
         if std.sys.Env.var(k) is .Some(v) {
             m.insert(k.clone(), move v)
         }
@@ -304,6 +383,12 @@ Options:
   --include-stopped, -S   Include stopped containers
   --revive-stopped        Start stopped containers after updating them
   --webhook URL           Optional generic JSON or Discord webhook URL
+  --no-autoheal           Disable watchdog auto-heal restarts
+  --watchdog-interval S   Watchdog health check interval (default: 30s)
+  --soak-secs S           Post-update soak window before old-image cleanup / delayed rollback (default: 900, 0 disables)
+  --max-restarts N        Max auto-heal restarts per container within window before circuit breaker opens (default: 3)
+  --escalation-webhook URL  Optional signed escalation webhook URL (incidents, circuit breaker, delayed rollback)
+  --escalation-secret SECRET  HMAC-SHA256 signing secret for X-BloodTower-Signature header
   -V, --version           Print version
   -h, --help              Show this help
 
@@ -312,6 +397,12 @@ Watchtower Environment Compatibility:
   WATCHTOWER_LABEL_ENABLE, WATCHTOWER_MONITOR_ONLY, WATCHTOWER_CLEANUP,
   WATCHTOWER_INCLUDE_STOPPED, WATCHTOWER_REVIVE_STOPPED, WATCHTOWER_TIMEOUT,
   WATCHTOWER_SCOPE, WATCHTOWER_RUN_ONCE, WATCHTOWER_NOTIFICATION_URL
+
+BloodTower v0.2.0 Recovery & Escalation Environment Variables:
+  BLOODTOWER_AUTOHEAL (true/false), BLOODTOWER_WATCHDOG_INTERVAL,
+  BLOODTOWER_MAX_RESTARTS, BLOODTOWER_RESTART_WINDOW,
+  BLOODTOWER_SOAK_SECONDS, BLOODTOWER_ESCALATION_WEBHOOK_URL,
+  BLOODTOWER_ESCALATION_SECRET
 """
     try {
         std.sys.Stdio.write_out(help)?

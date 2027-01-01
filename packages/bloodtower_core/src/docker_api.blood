@@ -36,6 +36,12 @@ pub struct ContainerInspectInfo {
     pub health_status: Option<str> = .None,
     pub network_mode: str = "",
     pub labels: Map<str, str> = Map.new(),
+    pub exit_code: i64 = 0,
+    pub oom_killed: bool = false,
+    pub restart_count: u64 = 0,
+    pub health_log: str = "",
+    pub compose_project: str = "",
+    pub compose_service: str = "",
 }
 
 /// Inspected Docker image digest metadata.
@@ -169,6 +175,51 @@ pub fn url_encode(s: str) -> str {
     out.to_str() ?? ""
 }
 
+/// Decode a Docker Engine log stream: strips 8-byte multiplexed frame headers
+/// (`[stream_type (1|2), 0, 0, 0, be_u32_len]`) when present, otherwise treats
+/// the input as a plain TTY stream.
+pub fn decode_docker_log_stream(raw: [u8]) -> str {
+    if raw.len() < 8 {
+        return std.text.from_utf8_lossy(raw)
+    }
+    let first_type = raw[0]
+    if (first_type != 1u8 && first_type != 2u8) || raw[1] != 0u8 || raw[2] != 0u8 || raw[3] != 0u8 {
+        return std.text.from_utf8_lossy(raw)
+    }
+    let first_len = read_be_u32(raw, 4)
+    if first_len > raw.len() - 8 {
+        return std.text.from_utf8_lossy(raw)
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let pos: u64 = 0
+    while pos < raw.len() {
+        if pos + 8 > raw.len() {
+            return std.text.from_utf8_lossy(raw)
+        }
+        let st = raw[pos]
+        if (st != 1u8 && st != 2u8) || raw[pos + 1] != 0u8 || raw[pos + 2] != 0u8 || raw[pos + 3] != 0u8 {
+            return std.text.from_utf8_lossy(raw)
+        }
+        let frame_len = read_be_u32(raw, pos + 4)
+        pos += 8
+        if pos + frame_len > raw.len() {
+            return std.text.from_utf8_lossy(raw)
+        }
+        if frame_len > 0 {
+            out.push_bytes(raw[pos..(pos + frame_len)])
+            pos += frame_len
+        }
+    }
+    std.text.from_utf8_lossy(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn read_be_u32(raw: [u8], off: u64) -> u64 {
+    (raw[off].to_u64() << 24u64)
+        | (raw[off + 1].to_u64() << 16u64)
+        | (raw[off + 2].to_u64() << 8u64)
+        | raw[off + 3].to_u64()
+}
+
 // ---------------------------------------------------------------------------
 // Docker Engine API paths & image reference helpers
 // ---------------------------------------------------------------------------
@@ -225,6 +276,14 @@ pub fn create_container_path(name: str) -> str {
 
 pub fn start_container_path(id: str) -> str {
     "/containers/${url_encode(id)}/start"
+}
+
+pub fn restart_container_path(id: str, timeout_secs: u64) -> str {
+    "/containers/${url_encode(id)}/restart?t=${timeout_secs}"
+}
+
+pub fn container_logs_path(id: str, tail: u64) -> str {
+    "/containers/${url_encode(id)}/logs?stdout=1&stderr=1&tail=${tail}"
 }
 
 pub fn remove_container_path(id: str, force: bool) -> str {
@@ -382,15 +441,37 @@ pub fn parse_container_inspect(json_str: str) -> ContainerInspectInfo fails { Do
         let state_status = ""
         let running = false
         let health_status: Option<str> = .None
+        let health_log = ""
+        let exit_code: i64 = 0
+        let oom_killed = false
         if cur.opt_field("State")? is .Some(st) {
             state_status = st.str_or("Status", "")?
             running = st.bool_or("Running", false)?
+            exit_code = st.i64_or("ExitCode", 0)?
+            oom_killed = st.bool_or("OOMKilled", false)?
             if st.opt_field("Health")? is .Some(h) {
                 let hs = h.str_or("Status", "")?
                 if !hs.is_empty() {
                     health_status = .Some(hs)
                 }
+                if h.opt_field("Log")? is .Some(log_c) {
+                    let lc = log_c
+                    let last_output = ""
+                    while lc.next_elem()? is .Some(entry) {
+                        last_output = entry.str_or("Output", "")?
+                    }
+                    health_log = last_output
+                }
             }
+        }
+        let restart_count: u64 = cur.u64_or("RestartCount", 0)?
+        let compose_project = ""
+        if labels.get_view("com.docker.compose.project") is .Some(v) {
+            compose_project = v.to_owned()
+        }
+        let compose_service = ""
+        if labels.get_view("com.docker.compose.service") is .Some(v) {
+            compose_service = v.to_owned()
         }
         let network_mode = ""
         if cur.opt_field("HostConfig")? is .Some(hc) {
@@ -406,6 +487,12 @@ pub fn parse_container_inspect(json_str: str) -> ContainerInspectInfo fails { Do
             health_status,
             network_mode,
             labels,
+            exit_code,
+            oom_killed,
+            restart_count,
+            health_log,
+            compose_project,
+            compose_service,
         }
     } catch {
         err => fail DockerApiError.MalformedJson { msg: err.format() },
@@ -474,10 +561,27 @@ pub fn parse_create_container_id(json_str: str) -> str fails { DockerApiError } 
 /// policy, devices, GPU `DeviceRequests`, sysctls, caps, DNS, shm_size, tmpfs, healthcheck, and
 /// primary network endpoint config (aliases, IPAMConfig, links, driver opts).
 pub fn build_recreate_payload(inspect_json: str, new_image_ref: str) -> str fails { DockerApiError } {
+    build_recreate_payload_with_overrides(inspect_json, new_image_ref, .None)?
+}
+
+/// Same as `build_recreate_payload`, optionally overriding `HostConfig.NetworkMode`
+/// (used when cascading shared-network dependents to a newly created parent container).
+pub fn build_recreate_payload_with_overrides(
+    inspect_json: str,
+    new_image_ref: str,
+    network_mode_override: Option<str>,
+) -> str fails { DockerApiError } {
     let bytes = std.bytes.of_str(inspect_json)
     let root = std.json.Cursor.new(bytes)
     let out = std.bytes.Bytes.with_capacity(inspect_json.len() + 64)
     let has_config = true
+    let override_nm: Option<str> = .None
+    if network_mode_override is .Some(nm) {
+        let trimmed = nm.trim()
+        if !trimmed.is_empty() {
+            override_nm = .Some(trimmed.clone())
+        }
+    }
 
     try {
         let old_id = root.str_or("Id", "")?
@@ -534,14 +638,50 @@ pub fn build_recreate_payload(inspect_json: str, new_image_ref: str) -> str fail
                 out.push_byte('"')
             }
 
-            // Preserve HostConfig verbatim (Mounts, Binds, PortBindings, RestartPolicy, Devices, DeviceRequests/GPU, etc.).
+            // Preserve HostConfig verbatim (Mounts, Binds, PortBindings, RestartPolicy, Devices, DeviceRequests/GPU, etc.),
+            // rewriting only NetworkMode when an override is supplied.
             let network_mode = ""
             if root.opt_field("HostConfig")? is .Some(hc_c) {
                 network_mode = hc_c.str_or("NetworkMode", "")?
+                if override_nm is .Some(nm_new) {
+                    network_mode = nm_new.clone()
+                }
                 if !first { out.push_byte(',') }
                 first = false
                 out.push_str("\"HostConfig\":")
-                out.push_bytes(hc_c.raw()?)
+                if override_nm is .Some(nm_new) {
+                    out.push_byte('{')
+                    let hc_first = true
+                    let wrote_nm = false
+                    let hc_iter = hc_c
+                    while hc_iter.next_field()? is .Some(hf) {
+                        let hkey = hf.key_str()?
+                        if hkey == "NetworkMode" {
+                            if !hc_first { out.push_byte(',') }
+                            hc_first = false
+                            out.push_str("\"NetworkMode\":\"")
+                            out.push_str(bloodtower_core.json_escape(nm_new))
+                            out.push_byte('"')
+                            wrote_nm = true
+                            continue
+                        }
+                        if !hc_first { out.push_byte(',') }
+                        hc_first = false
+                        out.push_byte('"')
+                        out.push_str(bloodtower_core.json_escape(hkey))
+                        out.push_str("\":")
+                        out.push_bytes(hf.value.raw()?)
+                    }
+                    if !wrote_nm {
+                        if !hc_first { out.push_byte(',') }
+                        out.push_str("\"NetworkMode\":\"")
+                        out.push_str(bloodtower_core.json_escape(nm_new))
+                        out.push_byte('"')
+                    }
+                    out.push_byte('}')
+                } else {
+                    out.push_bytes(hc_c.raw()?)
+                }
             }
 
             // Preserve primary NetworkingConfig unless network_mode forbids endpoint config (host / none / container:*).

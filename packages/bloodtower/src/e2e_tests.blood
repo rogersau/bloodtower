@@ -14,6 +14,10 @@ priv struct MockContainer {
     labels: Map<str, str>,
     host_config_json: str,
     networks_json: str,
+    network_mode: str = "compose_default",
+    state_status: str = "",
+    exit_code: i64 = 0,
+    oom_killed: bool = false,
     captured_create_payload: str = "",
 }
 
@@ -24,6 +28,7 @@ priv struct MockDockerState {
     removed_containers: Vec<str> = [],
     removed_images: Vec<str> = [],
     connected_networks: Vec<str> = [],
+    restarted_containers: Vec<str> = [],
     call_log: Vec<str> = [],
     fail_start_for_image_id: str = "",
     unhealthy_for_image_id: str = "",
@@ -142,10 +147,16 @@ priv fn dispatch_mock_docker(
             if !include_all && !c.running { continue }
             if !first { out.push(",") }
             first = false
-            let st_str = if c.running { "running" } else { "exited" }
+            let st_str = if !c.state_status.is_empty() {
+                c.state_status.clone()
+            } else if c.running {
+                "running"
+            } else {
+                "exited"
+            }
             out.push("{\"Id\":\"${c.id}\",\"Names\":[\"/${c.name}\"],\"Image\":\"${c.image}\",")
             out.push("\"ImageID\":\"${c.image_id}\",\"State\":\"${st_str}\",")
-            out.push("\"Labels\":${encode_str_map(c.labels)},\"HostConfig\":{\"NetworkMode\":\"compose_default\"}}")
+            out.push("\"Labels\":${encode_str_map(c.labels)},\"HostConfig\":{\"NetworkMode\":\"${c.network_mode}\"}}")
         }
         out.push("]")
         return (200u16, "OK", false, out)
@@ -193,11 +204,15 @@ priv fn dispatch_mock_docker(
         let img = try { cur.str_or("Image", "unknown")? } catch { std.json.Bad { .. } => "unknown" }
         let parsed_ref = bloodtower_core.docker_api.parse_image_ref(img)
         let lookup_key = "${parsed_ref.from_image}:${parsed_ref.tag}"
-        let img_id = match st.registry_image_ids.get_view(lookup_key) {
-            .Some(v) => v.to_owned(),
-            .None => match st.registry_image_ids.get_view(img) {
-                .Some(v2) => v2.to_owned(),
-                .None => "sha256:newimg",
+        let img_id = if img.starts_with("sha256:") {
+            img.clone()
+        } else {
+            match st.registry_image_ids.get_view(lookup_key) {
+                .Some(v) => v.to_owned(),
+                .None => match st.registry_image_ids.get_view(img) {
+                    .Some(v2) => v2.to_owned(),
+                    .None => "sha256:newimg",
+                }
             }
         }
         let new_id = "newct0000000${st.next_new_seq}"
@@ -207,6 +222,13 @@ priv fn dispatch_mock_docker(
         } else {
             .Some("healthy")
         }
+        let nm = extract_json_network_mode(body)
+        let resolved_nm = if nm.is_empty() { "compose_default" } else { nm.clone() }
+        let hc_json = if nm.is_empty() {
+            "{}"
+        } else {
+            "{\"NetworkMode\":\"${nm}\"}"
+        }
         st.containers.push(MockContainer {
             id: new_id.clone(),
             name,
@@ -215,8 +237,9 @@ priv fn dispatch_mock_docker(
             running: false,
             health_status: health,
             labels: Map.new(),
-            host_config_json: "{}",
+            host_config_json: hc_json,
             networks_json: "{}",
+            network_mode: resolved_nm,
             captured_create_payload: body.clone(),
         })
         return (201u16, "Created", false, "{\"Id\":\"${new_id}\",\"Warnings\":[]}")
@@ -234,19 +257,53 @@ priv fn dispatch_mock_docker(
         for i in 0..st.containers.len() {
             let c = st.containers[i]
             if c.id == cid {
-                let status_str = if c.running { "running" } else { "exited" }
+                let status_str = if !c.state_status.is_empty() {
+                    c.state_status.clone()
+                } else if c.running {
+                    "running"
+                } else {
+                    "exited"
+                }
                 let health_json = match c.health_status {
                     .Some(h) => ",\"Health\":{\"Status\":\"${h}\"}",
                     .None => "",
                 }
                 let short_h = bloodtower_core.short_id(c.id)
                 let resp = """
-{"Id":"${c.id}","Name":"/${c.name}","Image":"${c.image_id}","State":{"Status":"${status_str}","Running":${c.running}${health_json}},"Config":{"Hostname":"${short_h}","Env":["TZ=Australia/Sydney","NVIDIA_VISIBLE_DEVICES=all"],"Image":"${c.image}","Labels":${encode_str_map(c.labels)},"ExposedPorts":{"8096/tcp":{}}},"HostConfig":${c.host_config_json},"NetworkSettings":{"Networks":${c.networks_json}}}
+{"Id":"${c.id}","Name":"/${c.name}","Image":"${c.image_id}","State":{"Status":"${status_str}","Running":${c.running},"ExitCode":${c.exit_code},"OOMKilled":${c.oom_killed}${health_json}},"Config":{"Hostname":"${short_h}","Env":["TZ=Australia/Sydney","NVIDIA_VISIBLE_DEVICES=all"],"Image":"${c.image}","Labels":${encode_str_map(c.labels)},"ExposedPorts":{"8096/tcp":{}}},"HostConfig":${c.host_config_json},"NetworkSettings":{"Networks":${c.networks_json}}}
 """
                 return (200u16, "OK", false, resp)
             }
         }
         return (404u16, "Not Found", false, "{\"message\":\"no such container\"}")
+    }
+
+    if method == "GET" && target.starts_with("/containers/") && target.contains("/logs") {
+        let cid = extract_container_id_before(target, "/logs")
+        let found = false
+        for i in 0..st.containers.len() {
+            if st.containers[i].id == cid { found = true }
+        }
+        if !found {
+            return (404u16, "Not Found", false, "{\"message\":\"no such container\"}")
+        }
+        let raw = std.bytes.Bytes.with_capacity(256)
+        raw.push_bytes(docker_log_frame(1u8, "2027/01/01 00:00:00 flaky starting\n"))
+        raw.push_bytes(docker_log_frame(2u8, "FATAL: upstream down\n"))
+        let framed = std.text.from_utf8_lossy(raw.view_of())
+        return (200u16, "OK", false, framed)
+    }
+
+    if method == "POST" && target.starts_with("/containers/") && target.contains("/restart") {
+        let cid = extract_container_id_before(target, "/restart")
+        for i in 0..st.containers.len() {
+            if st.containers[i].id == cid {
+                st.restarted_containers.push(cid.clone())
+                st.containers[i].running = true
+                return (204u16, "No Content", false, "")
+            }
+        }
+        return (404u16, "Not Found", false, "{\"message\":\"not found\"}")
     }
 
     if method == "POST" && target.starts_with("/containers/") && target.contains("/stop") {
@@ -613,10 +670,25 @@ test "e2e bsqlite history and http.App dashboard and api endpoints" {
                 outcome: "updated",
                 detail: "updated and removed old image",
             })?
+            store.insert_incident(bloodtower.history.IncidentRecord {
+                timestamp: 1700000006,
+                event_type: "update_failed",
+                severity: "error",
+                container_name: "duckdns",
+                container_id: "112233445566",
+                image: "lscr.io/linuxserver/duckdns",
+                reason: "seeded incident for api test",
+                rollback_status: "rolled_back",
+                escalated: true,
+                escalation_result: "ok",
+                logs_tail: "line1\nline2",
+            })?
             let runs = store.recent_runs(10)?
             let evs = store.recent_events(10)?
+            let incs = store.recent_incidents(10)?
             assert runs.len() == 1 && runs[0].updated == 1
             assert evs.len() == 1 && evs[0].container_name == "duckdns"
+            assert incs.len() == 1 && incs[0].event_type == "update_failed"
         }
 
         // 2. Spin up TowerApp on an ephemeral loopback port and verify all endpoints.
@@ -632,13 +704,18 @@ test "e2e bsqlite history and http.App dashboard and api endpoints" {
             tz: "Australia/Sydney",
             label_enable: true,
             cleanup: true,
+            autoheal_enabled: true,
+            soak_secs: 900,
+            escalation_configured: true,
         }
         let shared_st = std.sync.Shared.new_mutex(move st)
         defer std.sync.Shared.release_mutex(move shared_st)
         let stop = std.sync.Shared.new_atomic(false)
         defer std.sync.Shared.release_atomic(move stop)
-        let run_ch: std.sync.Channel<bloodtower.web.RunTrigger> = std.sync.Channel.new(2)
-        defer std.sync.Channel.release(move run_ch)
+        let cmd_ch: std.sync.Channel<bloodtower.web.DaemonCommand> = std.sync.Channel.new(16)
+        defer std.sync.Channel.release(move cmd_ch)
+        let log_broker = std.sync.Shared.new_mutex(bloodtower.web.LogBroker {})
+        defer std.sync.Shared.release_mutex(move log_broker)
 
         scope {
             let srv = fork {
@@ -646,10 +723,12 @@ test "e2e bsqlite history and http.App dashboard and api endpoints" {
                 defer std.sync.Shared.release_mutex(move s)
                 let st_flag = stop.share()
                 defer std.sync.Shared.release_atomic(move st_flag)
-                let sink = run_ch.sink()
+                let sink = cmd_ch.sink()
                 defer std.sync.Sink.release(move sink)
+                let broker = log_broker.share()
+                defer std.sync.Shared.release_mutex(move broker)
                 let db_copy = db_path.clone()
-                provide { bloodtower.web.TowerApp(s, db_copy, sink) } {
+                provide { bloodtower.web.TowerApp(s, db_copy, sink, broker) } {
                     try {
                         http.serve_on(listener, http.ServeOptions { tick_ms: .Some(25), drain_ms: 200 }) { _ms =>
                             if (std.sync.Shared.with(st_flag) { a => a.load(std.sync.Ordering.Relaxed) }) {
@@ -669,8 +748,11 @@ test "e2e bsqlite history and http.App dashboard and api endpoints" {
             let r_health = try http.Client.get("${base}/health", http.RequestOptions {})
             let r_status = try http.Client.get("${base}/api/status", http.RequestOptions {})
             let r_hist = try http.Client.get("${base}/api/history", http.RequestOptions {})
+            let r_inc = try http.Client.get("${base}/api/incidents", http.RequestOptions {})
             let r_ui = try http.Client.get("${base}/", http.RequestOptions {})
             let r_run = try http.Client.post("${base}/api/run?dry_run=true", http.ClientBody.Empty, http.RequestOptions {})
+            let r_restart = try http.Client.post("${base}/api/container/restart?id=112233445566", http.ClientBody.Empty, http.RequestOptions {})
+            let r_testesc = try http.Client.post("${base}/api/test-escalation", http.ClientBody.Empty, http.RequestOptions {})
 
             std.sync.Shared.with(stop) { a => a.store(true, std.sync.Ordering.Relaxed) }
             srv.join_ok()
@@ -686,6 +768,10 @@ test "e2e bsqlite history and http.App dashboard and api endpoints" {
             let status_txt = std.text.from_utf8_lossy(s_resp.body)
             assert status_txt.contains("Australia/Sydney")
             assert status_txt.contains("0 0 3 * * *")
+            assert status_txt.contains("\"autoheal_enabled\":true")
+            assert status_txt.contains("\"soak_secs\":900")
+            assert status_txt.contains("\"escalation_configured\":true")
+            assert status_txt.contains("\"active_soaks\":0")
 
             let hi_resp = r_hist?
             assert hi_resp.status == 200u16
@@ -693,13 +779,30 @@ test "e2e bsqlite history and http.App dashboard and api endpoints" {
             assert hist_txt.contains("duckdns")
             assert hist_txt.contains("updated and removed old image")
 
+            let inc_resp = r_inc?
+            assert inc_resp.status == 200u16
+            let inc_txt = std.text.from_utf8_lossy(inc_resp.body)
+            assert inc_txt.contains("\"incidents\":[")
+            assert inc_txt.contains("update_failed")
+            assert inc_txt.contains("seeded incident for api test")
+
             let ui_resp = r_ui?
             assert ui_resp.status == 200u16
-            assert std.text.from_utf8_lossy(ui_resp.body).contains("BloodTower")
+            let ui_body = std.text.from_utf8_lossy(ui_resp.body)
+            assert ui_body.contains("BloodTower")
+            assert ui_body.contains("v0.2.0")
+            assert ui_body.contains("Test Escalation")
+            assert ui_body.contains("Rollback")
 
             let run_resp = r_run?
             assert run_resp.status == 202u16
-            assert run_ch.try_recv() == .Ok(bloodtower.web.RunTrigger { dry_run: true })
+            assert cmd_ch.try_recv() == .Ok(bloodtower.web.DaemonCommand.RunCycle { dry_run: true })
+            let restart_resp = r_restart?
+            assert restart_resp.status == 202u16
+            assert cmd_ch.try_recv() == .Ok(bloodtower.web.DaemonCommand.RestartContainer { id: "112233445566" })
+            let testesc_resp = r_testesc?
+            assert testesc_resp.status == 202u16
+            assert cmd_ch.try_recv() == .Ok(bloodtower.web.DaemonCommand.TestEscalation)
         }
     }
 }
@@ -714,6 +817,12 @@ test "cli parser and discord/generic webhook formatting" {
         "--schedule", "0 0 3 * * *",
         "--label-enable",
         "--cleanup",
+        "--no-autoheal",
+        "--watchdog-interval", "15",
+        "--soak-secs", "120",
+        "--max-restarts", "4",
+        "--escalation-webhook", "http://127.0.0.1:9999/hook",
+        "--escalation-secret", "hush",
         "duckdns",
     ]
     let parsed = bloodtower.parse_cli_args(args)?
@@ -722,6 +831,12 @@ test "cli parser and discord/generic webhook formatting" {
     assert parsed.socket_path == .Some("/tmp/d.sock")
     assert parsed.port == .Some(8088u16)
     assert parsed.db_path == .Some("/tmp/h.db")
+    assert parsed.no_autoheal
+    assert parsed.watchdog_interval_secs == .Some(15u64)
+    assert parsed.soak_secs == .Some(120u64)
+    assert parsed.max_restarts == .Some(4u64)
+    assert parsed.escalation_webhook_url == .Some("http://127.0.0.1:9999/hook")
+    assert parsed.escalation_secret == .Some("hush")
     assert parsed.targets.len() == 1 && parsed.targets[0] == "duckdns"
 
     let discord_url = bloodtower.notify.resolve_webhook_url("discord://myToken@123456")
@@ -748,6 +863,546 @@ test "cli parser and discord/generic webhook formatting" {
     let gp = bloodtower.notify.build_webhook_payload("https://hooks.example/bt", run, evs)
     assert gp.contains("\"source\":\"bloodtower\"")
     assert gp.contains("\"updated\":1")
+}
+
+// ---------------------------------------------------------------------------
+// E2E Test 4: Startup orphan recovery (restore broken primary + remove stale backup)
+// ---------------------------------------------------------------------------
+
+test "e2e startup orphan recovery restores broken primary and removes stale backup" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bt_e2e_orphan_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let sock_path = std.path.join(tmp.path(), "docker.sock")
+
+        let init_state = MockDockerState {}
+        // Orphaned backup for `app` plus a broken (exited) primary -> restore backup & remove broken primary.
+        init_state.containers.push(MockContainer {
+            id: "orphanapp0001",
+            name: "app.bloodtower-old-1111",
+            image: "repo/app:latest",
+            image_id: "sha256:appold1111",
+            running: false,
+            health_status: .Some("healthy"),
+            labels: make_enabled_labels(false),
+            host_config_json: "{\"NetworkMode\":\"bridge\"}",
+            networks_json: "{\"bridge\":{}}",
+            network_mode: "bridge",
+        })
+        init_state.containers.push(MockContainer {
+            id: "brokenapp0001",
+            name: "app",
+            image: "repo/app:latest",
+            image_id: "sha256:appbad2222",
+            running: false,
+            state_status: "exited",
+            exit_code: 1,
+            health_status: .None,
+            labels: make_enabled_labels(false),
+            host_config_json: "{\"NetworkMode\":\"bridge\"}",
+            networks_json: "{\"bridge\":{}}",
+            network_mode: "bridge",
+        })
+        // Stale backup for healthy `oksvc` -> delete backup, keep primary.
+        init_state.containers.push(MockContainer {
+            id: "orphanok00002",
+            name: "oksvc.bloodtower-old-2222",
+            image: "repo/oksvc:latest",
+            image_id: "sha256:okold222",
+            running: false,
+            health_status: .Some("healthy"),
+            labels: make_enabled_labels(false),
+            host_config_json: "{\"NetworkMode\":\"bridge\"}",
+            networks_json: "{\"bridge\":{}}",
+            network_mode: "bridge",
+        })
+        init_state.containers.push(MockContainer {
+            id: "oksvcprim001",
+            name: "oksvc",
+            image: "repo/oksvc:latest",
+            image_id: "sha256:oknew333",
+            running: true,
+            health_status: .Some("healthy"),
+            labels: make_enabled_labels(false),
+            host_config_json: "{\"NetworkMode\":\"bridge\"}",
+            networks_json: "{\"bridge\":{}}",
+            network_mode: "bridge",
+        })
+
+        let shared_mock = std.sync.Shared.new_mutex(move init_state)
+        defer std.sync.Shared.release_mutex(move shared_mock)
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+
+        let listener = std.sys.Unix.listen(sock_path, 32)?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+
+        scope {
+            let srv_task = fork {
+                let m = shared_mock.share()
+                defer std.sync.Shared.release_mutex(move m)
+                let st = stop.share()
+                defer std.sync.Shared.release_atomic(move st)
+                serve_mock_docker_loop(listener, m, st)
+            }
+
+            let client = bloodtower.docker_unix.DockerClient.new(sock_path)
+            let actions = bloodtower.runner.run_orphan_recovery(client, "")
+            std.sync.Shared.with(stop) { a => a.store(true, std.sync.Ordering.Relaxed) }
+            srv_task.join_ok()
+
+            assert actions.len() == 2
+            let saw_restore = false
+            let saw_stale = false
+            for i in 0..actions.len() {
+                if actions[i].contains("restored backup") { saw_restore = true }
+                if actions[i].contains("removed stale backup") { saw_stale = true }
+            }
+            assert saw_restore
+            assert saw_stale
+
+            let (app_restored, broken_removed, ok_primary_ok, stale_removed) =
+                std.sync.Shared.with_mutex(shared_mock) { ms =>
+                    let restored = false
+                    let bad_gone = true
+                    let ok_ok = false
+                    let stale_gone = true
+                    for i in 0..ms.containers.len() {
+                        let c = ms.containers[i]
+                        if c.id == "orphanapp0001" && c.name == "app" && c.running { restored = true }
+                        if c.id == "brokenapp0001" { bad_gone = false }
+                        if c.id == "oksvcprim001" && c.name == "oksvc" && c.running { ok_ok = true }
+                        if c.id == "orphanok00002" { stale_gone = false }
+                    }
+                    let removed_broken = false
+                    let removed_stale = false
+                    for i in 0..ms.removed_containers.len() {
+                        if ms.removed_containers[i] == "brokenapp0001" { removed_broken = true }
+                        if ms.removed_containers[i] == "orphanok00002" { removed_stale = true }
+                    }
+                    (restored, bad_gone && removed_broken, ok_ok, stale_gone && removed_stale)
+                }
+            assert app_restored
+            assert broken_removed
+            assert ok_primary_ok
+            assert stale_removed
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// E2E Test 5: Shared-network cascade recreate after parent container update
+// ---------------------------------------------------------------------------
+
+test "e2e shared-network cascade recreates dependents to new parent container id" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bt_e2e_cascade_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let sock_path = std.path.join(tmp.path(), "docker.sock")
+
+        let init_state = MockDockerState {}
+        init_state.containers.push(MockContainer {
+            id: "vpnold000001",
+            name: "bloodvpn",
+            image: "ghcr.io/example/bloodvpn:latest",
+            image_id: "sha256:oldvpn111",
+            running: true,
+            health_status: .Some("healthy"),
+            labels: make_enabled_labels(false),
+            host_config_json: "{\"NetworkMode\":\"compose_default\"}",
+            networks_json: "{\"compose_default\":{}}",
+            network_mode: "compose_default",
+        })
+        init_state.containers.push(MockContainer {
+            id: "transold001",
+            name: "transmission",
+            image: "bitblood:local",
+            image_id: "sha256:localonly555",
+            running: true,
+            health_status: .Some("healthy"),
+            labels: make_enabled_labels(false),
+            host_config_json: "{\"NetworkMode\":\"container:vpnold000001\"}",
+            networks_json: "{}",
+            network_mode: "container:vpnold000001",
+        })
+        init_state.registry_image_ids.insert("ghcr.io/example/bloodvpn:latest", "sha256:newvpn222")
+
+        let shared_mock = std.sync.Shared.new_mutex(move init_state)
+        defer std.sync.Shared.release_mutex(move shared_mock)
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+
+        let listener = std.sys.Unix.listen(sock_path, 32)?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+
+        scope {
+            let srv_task = fork {
+                let m = shared_mock.share()
+                defer std.sync.Shared.release_mutex(move m)
+                let st = stop.share()
+                defer std.sync.Shared.release_atomic(move st)
+                serve_mock_docker_loop(listener, m, st)
+            }
+
+            let cfg = bloodtower_core.config.TowerConfig {
+                socket_path: sock_path.clone(),
+                label_enable: true,
+                cleanup: false,
+                include_stopped: false,
+                health_timeout_secs: 2,
+                soak_secs: 0,
+            }
+            let client = bloodtower.docker_unix.DockerClient.new(sock_path)
+            let cycle = bloodtower.runner.execute_cycle_full(cfg, client, "test-cascade", false, "", 10, false)
+
+            std.sync.Shared.with(stop) { a => a.store(true, std.sync.Ordering.Relaxed) }
+            srv_task.join_ok()
+
+            assert cycle.run.updated == 2
+            assert cycle.events.len() == 2
+            assert cycle.events[1].container_name == "transmission"
+            assert cycle.events[1].outcome == "updated"
+            assert cycle.events[1].detail.contains("shared-network")
+
+            let (new_vpn_id, new_vpn_running, trans_payload, trans_running, old_vpn_gone, old_trans_gone) =
+                std.sync.Shared.with_mutex(shared_mock) { ms =>
+                    let nv_id = ""
+                    let nv_run = false
+                    let t_pay = ""
+                    let t_run = false
+                    let ov_gone = true
+                    let ot_gone = true
+                    for i in 0..ms.containers.len() {
+                        let c = ms.containers[i]
+                        if c.id == "vpnold000001" { ov_gone = false }
+                        if c.id == "transold001" { ot_gone = false }
+                        if c.name == "bloodvpn" && c.id != "vpnold000001" {
+                            nv_id = c.id.clone()
+                            nv_run = c.running
+                        }
+                        if c.name == "transmission" && c.id != "transold001" {
+                            t_pay = c.captured_create_payload.clone()
+                            t_run = c.running
+                        }
+                    }
+                    (nv_id, nv_run, t_pay, t_run, ov_gone, ot_gone)
+                }
+            assert !new_vpn_id.is_empty()
+            assert new_vpn_running
+            assert trans_running
+            assert old_vpn_gone
+            assert old_trans_gone
+            assert trans_payload.contains("\"NetworkMode\":\"container:${new_vpn_id}\"")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// E2E Test 6: Post-update soak delayed rollback via watchdog
+// ---------------------------------------------------------------------------
+
+test "e2e post-update soak delayed rollback restores previous image on unhealthy" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bt_e2e_soak_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let sock_path = std.path.join(tmp.path(), "docker.sock")
+
+        let init_state = MockDockerState {}
+        init_state.containers.push(MockContainer {
+            id: "soakold00001",
+            name: "app",
+            image: "ghcr.io/example/app:latest",
+            image_id: "sha256:oldsoak111",
+            running: true,
+            health_status: .Some("healthy"),
+            labels: make_enabled_labels(false),
+            host_config_json: "{\"NetworkMode\":\"compose_default\"}",
+            networks_json: "{\"compose_default\":{}}",
+            network_mode: "compose_default",
+        })
+        init_state.registry_image_ids.insert("ghcr.io/example/app:latest", "sha256:newsoak222")
+
+        let shared_mock = std.sync.Shared.new_mutex(move init_state)
+        defer std.sync.Shared.release_mutex(move shared_mock)
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+
+        let listener = std.sys.Unix.listen(sock_path, 32)?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+
+        scope {
+            let srv_task = fork {
+                let m = shared_mock.share()
+                defer std.sync.Shared.release_mutex(move m)
+                let st = stop.share()
+                defer std.sync.Shared.release_atomic(move st)
+                serve_mock_docker_loop(listener, m, st)
+            }
+
+            let cfg = bloodtower_core.config.TowerConfig {
+                socket_path: sock_path.clone(),
+                label_enable: true,
+                cleanup: true,
+                include_stopped: false,
+                health_timeout_secs: 2,
+                soak_secs: 3600,
+                max_restarts: 3,
+                restart_window_secs: 900,
+            }
+            let client = bloodtower.docker_unix.DockerClient.new(sock_path)
+            let cycle = bloodtower.runner.execute_cycle_full(cfg, client, "test-soak", false, "", 10, true)
+
+            assert cycle.run.updated == 1
+            assert cycle.soak_records.len() == 1
+            assert cycle.soak_records[0].container_name == "app"
+            assert cycle.soak_records[0].old_image_id == "sha256:oldsoak111"
+            assert cycle.soak_records[0].new_image_id == "sha256:newsoak222"
+
+            let (removed_imgs_after_update, new_ok) = std.sync.Shared.with_mutex(shared_mock) { ms =>
+                let ok = false
+                for i in 0..ms.containers.len() {
+                    let c = ms.containers[i]
+                    if c.name == "app" && c.image_id == "sha256:newsoak222" && c.running {
+                        ok = true
+                    }
+                }
+                (ms.removed_images.len(), ok)
+            }
+            assert removed_imgs_after_update == 0
+            assert new_ok
+
+            // Flip the updated container unhealthy inside the soak window.
+            std.sync.Shared.with_mutex(shared_mock) { ms =>
+                for i in 0..ms.containers.len() {
+                    if ms.containers[i].name == "app" {
+                        ms.containers[i].health_status = .Some("unhealthy")
+                    }
+                }
+            }
+
+            let soaks = cycle.soak_records.clone()
+            let restart_map: Map<str, bloodtower_core.recovery.RestartRecord> = Map.new()
+            let tick = bloodtower.runner.run_watchdog_tick(cfg, client, "", mut restart_map, mut soaks, 10)
+
+            std.sync.Shared.with(stop) { a => a.store(true, std.sync.Ordering.Relaxed) }
+            srv_task.join_ok()
+
+            assert tick.rollbacks == 1
+            assert tick.incidents.len() == 1
+            assert tick.incidents[0].event_type == "delayed_rollback"
+            assert tick.incidents[0].severity == "warning"
+            assert tick.incidents[0].container == "app"
+            assert tick.active_soaks == 0
+            assert soaks.len() == 0
+
+            let (rolled_back_ok, final_img) = std.sync.Shared.with_mutex(shared_mock) { ms =>
+                let ok = false
+                let img = ""
+                for i in 0..ms.containers.len() {
+                    let c = ms.containers[i]
+                    if c.name == "app" && c.running {
+                        img = c.image_id.clone()
+                        if c.image_id == "sha256:oldsoak111" { ok = true }
+                    }
+                }
+                (ok, img)
+            }
+            assert rolled_back_ok
+            assert final_img == "sha256:oldsoak111"
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// E2E Test 7: Watchdog auto-heal + circuit breaker + HMAC-SHA256 webhook
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+priv struct CapturedHook {
+    pub signature: str = "",
+    pub event: str = "",
+    pub container: str = "",
+    pub body: str = "",
+}
+
+priv layer CapturingWebhookApp(
+    hooks: std.sync.Shared<std.sync.Mutex<Vec<CapturedHook>>>,
+): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Post, "/hook", 1u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.route_id() == 1u32 {
+            let sig = req.header("X-BloodTower-Signature") ?? ""
+            let ev = req.header("X-BloodTower-Event") ?? ""
+            let cont = req.header("X-BloodTower-Container") ?? ""
+            let body = std.text.from_utf8_lossy(req.body_bytes())
+            std.sync.Shared.with_mutex(hooks) { list =>
+                list.push(CapturedHook {
+                    signature: sig,
+                    event: ev,
+                    container: cont,
+                    body: body,
+                })
+            }
+            return http.Response.ok("ok")
+        }
+        http.Response.status(404u16)
+    }
+}
+
+test "e2e watchdog autoheal circuit breaker and signed HMAC escalation webhook" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        tls.Unaudited,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bt_e2e_watchdog_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let sock_path = std.path.join(tmp.path(), "docker.sock")
+
+        let init_state = MockDockerState {}
+        init_state.containers.push(MockContainer {
+            id: "flaky0000001",
+            name: "flaky",
+            image: "repo/flaky:latest",
+            image_id: "sha256:flakyold",
+            running: true,
+            health_status: .Some("unhealthy"),
+            labels: make_enabled_labels(false),
+            host_config_json: "{\"NetworkMode\":\"bridge\"}",
+            networks_json: "{\"bridge\":{}}",
+            network_mode: "bridge",
+        })
+
+        let shared_mock = std.sync.Shared.new_mutex(move init_state)
+        defer std.sync.Shared.release_mutex(move shared_mock)
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+
+        let docker_listener = std.sys.Unix.listen(sock_path, 32)?
+        defer std.sys.Net.close_quiet(move docker_listener)
+        std.sys.Net.set_nonblocking(docker_listener, true)?
+
+        let loopback = std.sys.SocketAddr.v4(
+            std.sys.Ipv4Addr.from_octets([127u8, 0u8, 0u8, 1u8]),
+            0u16,
+        )
+        let hook_listener = std.sys.Net.listen(loopback, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move hook_listener)
+        let hook_port = std.sys.Net.local_port(hook_listener)?
+        let hook_url = "http://127.0.0.1:${hook_port}/hook"
+        let secret = "e2e-super-secret"
+
+        let hooks_init: Vec<CapturedHook> = []
+        let shared_hooks = std.sync.Shared.new_mutex(move hooks_init)
+        defer std.sync.Shared.release_mutex(move shared_hooks)
+
+        scope {
+            let srv_task = fork {
+                let m = shared_mock.share()
+                defer std.sync.Shared.release_mutex(move m)
+                let st = stop.share()
+                defer std.sync.Shared.release_atomic(move st)
+                serve_mock_docker_loop(docker_listener, m, st)
+            }
+
+            let hook_task = fork {
+                let h = shared_hooks.share()
+                defer std.sync.Shared.release_mutex(move h)
+                let st_flag = stop.share()
+                defer std.sync.Shared.release_atomic(move st_flag)
+                provide { CapturingWebhookApp(h) } {
+                    try {
+                        http.serve_on(
+                            hook_listener,
+                            http.ServeOptions { tick_ms: .Some(25), drain_ms: 200 },
+                        ) { _ms =>
+                            if (std.sync.Shared.with(st_flag) { a => a.load(std.sync.Ordering.Relaxed) }) {
+                                http.TickAction.Stop
+                            } else {
+                                http.TickAction.Continue
+                            }
+                        }?
+                    } catch {
+                        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("e2e hook IO error: ${kind}"),
+                        _ => std.sys.Stdio.eprintln("e2e hook server stopped"),
+                    }
+                }
+            }
+
+            let cfg = bloodtower_core.config.TowerConfig {
+                socket_path: sock_path.clone(),
+                autoheal: true,
+                watchdog_interval_secs: 30,
+                max_restarts: 1,
+                restart_window_secs: 900,
+                soak_secs: 0,
+                escalation_webhook_url: .Some(hook_url.clone()),
+                escalation_secret: .Some(secret.clone()),
+                health_timeout_secs: 2,
+            }
+            let client = bloodtower.docker_unix.DockerClient.new(sock_path)
+            let restart_map: Map<str, bloodtower_core.recovery.RestartRecord> = Map.new()
+            let soaks: Vec<bloodtower_core.recovery.SoakRecord> = []
+
+            let tick1 = bloodtower.runner.run_watchdog_tick(cfg, client, "", mut restart_map, mut soaks, 10)
+            assert tick1.restarts == 1
+            assert tick1.incidents.len() == 0
+
+            let tick2 = bloodtower.runner.run_watchdog_tick(cfg, client, "", mut restart_map, mut soaks, 10)
+            assert tick2.restarts == 0
+            assert tick2.incidents.len() == 1
+            let inc = tick2.incidents[0].clone()
+            assert inc.event_type == "circuit_open"
+            assert inc.severity == "critical"
+            assert inc.container == "flaky"
+            assert inc.logs_tail.contains("FATAL: upstream down")
+
+            let send_res = bloodtower.notify.send_escalation_webhook(
+                hook_url,
+                .Some(secret.clone()),
+                inc,
+                5000,
+            )
+
+            std.sync.Shared.with(stop) { a => a.store(true, std.sync.Ordering.Relaxed) }
+            srv_task.join_ok()
+            hook_task.join_ok()
+
+            assert send_res == .Ok(())
+
+            let restarted = std.sync.Shared.with_mutex(shared_mock) { ms =>
+                ms.restarted_containers.clone()
+            }
+            assert restarted.len() == 1
+            assert restarted[0] == "flaky0000001"
+
+            let (hook_count, cap_sig, cap_event, cap_container, cap_body) =
+                std.sync.Shared.with_mutex(shared_hooks) { hs =>
+                    if hs.len() > 0 {
+                        (hs.len(), hs[0].signature.clone(), hs[0].event.clone(), hs[0].container.clone(), hs[0].body.clone())
+                    } else {
+                        (0u64, "", "", "", "")
+                    }
+                }
+            assert hook_count == 1
+            assert cap_event == "circuit_open"
+            assert cap_container == "flaky"
+            assert cap_sig.starts_with("sha256=")
+            let expected_sig = bloodtower_core.recovery.sign_hmac_sha256_header(secret, cap_body)
+            assert cap_sig == expected_sig
+            assert cap_body.contains("\"event_type\":\"circuit_open\"")
+            assert cap_body.contains("\"severity\":\"critical\"")
+            assert cap_body.contains("FATAL: upstream down")
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -840,6 +1495,37 @@ priv fn encode_str_map(m: Map<str, str>) -> str {
     }
     out.push("}")
     out
+}
+
+priv fn docker_log_frame(stream_type: u8, msg: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(msg.len() + 8)
+    out.push_byte(stream_type)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_u32_be(msg.len().to_u32())
+    out.push_str(msg)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn extract_json_network_mode(body: str) -> str {
+    let cur = std.json.Cursor.new(std.bytes.of_str(body))
+    let opt_hc: Option<std.json.Cursor> = try {
+        cur.opt_field("HostConfig")?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    if opt_hc is .Some(hc) {
+        let opt_mode: Option<str> = try {
+            hc.opt_str("NetworkMode")?
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        if opt_mode is .Some(m) {
+            return m
+        }
+    }
+    ""
 }
 
 priv fn hex_u64(n: u64) -> str {

@@ -37,6 +37,23 @@ pub struct ContainerEventRecord {
     pub detail: str = "",
 }
 
+/// Escalation / incident row persisted in SQLite (`incidents` table).
+@derive(Eq, Show)
+pub struct IncidentRecord {
+    pub id: i64 = 0,
+    pub timestamp: i64 = 0,
+    pub event_type: str = "",
+    pub severity: str = "",
+    pub container_name: str = "",
+    pub container_id: str = "",
+    pub image: str = "",
+    pub reason: str = "",
+    pub rollback_status: str = "",
+    pub escalated: bool = false,
+    pub escalation_result: str = "",
+    pub logs_tail: str = "",
+}
+
 /// Persistent SQLite history store backed by `bsqlite`.
 pub linear struct HistoryStore {
     pub db: bsqlite.Database,
@@ -143,6 +160,45 @@ CREATE TABLE IF NOT EXISTS container_events (
     let idx_sql = "CREATE INDEX IF NOT EXISTS idx_events_run_id ON container_events(run_id DESC, id DESC)"
     try {
         let _ = store.db.exec(idx_sql)?
+    } catch {
+        err => fail HistoryError.Db { msg: bsqlite.error_text(err) },
+    }
+
+    let soaks_sql = """
+CREATE TABLE IF NOT EXISTS soak_records (
+    container_name TEXT PRIMARY KEY,
+    container_id TEXT NOT NULL,
+    image_ref TEXT NOT NULL,
+    old_image_id TEXT NOT NULL,
+    new_image_id TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    soak_until INTEGER NOT NULL
+)
+"""
+    try {
+        let _ = store.db.exec(soaks_sql)?
+    } catch {
+        err => fail HistoryError.Db { msg: bsqlite.error_text(err) },
+    }
+
+    let incidents_sql = """
+CREATE TABLE IF NOT EXISTS incidents (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    timestamp INTEGER NOT NULL,
+    event_type TEXT NOT NULL,
+    severity TEXT NOT NULL,
+    container_name TEXT NOT NULL,
+    container_id TEXT NOT NULL,
+    image TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    rollback_status TEXT NOT NULL DEFAULT '',
+    escalated INTEGER NOT NULL DEFAULT 0,
+    escalation_result TEXT NOT NULL DEFAULT '',
+    logs_tail TEXT NOT NULL DEFAULT ''
+)
+"""
+    try {
+        let _ = store.db.exec(incidents_sql)?
     } catch {
         err => fail HistoryError.Db { msg: bsqlite.error_text(err) },
     }
@@ -274,6 +330,146 @@ LIMIT ?1
             new_digest: cell_str(rs, i, 7),
             outcome: cell_str(rs, i, 8),
             detail: cell_str(rs, i, 9),
+        })
+    }
+    out
+}
+
+/// Insert or update a post-update soak record keyed by container name.
+pub fn HistoryStore.upsert_soak(
+    mut store: HistoryStore,
+    rec: bloodtower_core.recovery.SoakRecord,
+) needs { std.sys.Fs } fails { HistoryError } {
+    let sql = """
+INSERT OR REPLACE INTO soak_records (
+    container_name, container_id, image_ref, old_image_id, new_image_id, updated_at, soak_until
+) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+"""
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(rec.container_name),
+        bsqlite.OwnedVal.text(rec.container_id),
+        bsqlite.OwnedVal.text(rec.image_ref),
+        bsqlite.OwnedVal.text(rec.old_image_id),
+        bsqlite.OwnedVal.text(rec.new_image_id),
+        bsqlite.OwnedVal.Int(rec.updated_at),
+        bsqlite.OwnedVal.Int(rec.soak_until),
+    ]
+    try {
+        let _ = store.db.exec_params(sql, params)?
+    } catch {
+        err => fail HistoryError.Db { msg: bsqlite.error_text(err) },
+    }
+}
+
+/// Delete a soak record for a container name.
+pub fn HistoryStore.delete_soak(
+    mut store: HistoryStore,
+    container_name: str,
+) needs { std.sys.Fs } fails { HistoryError } {
+    let sql = "DELETE FROM soak_records WHERE container_name = ?1"
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(container_name)]
+    try {
+        let _ = store.db.exec_params(sql, params)?
+    } catch {
+        err => fail HistoryError.Db { msg: bsqlite.error_text(err) },
+    }
+}
+
+/// List all persisted soak records ordered by container name.
+pub fn HistoryStore.list_soaks(
+    mut store: HistoryStore,
+) -> Vec<bloodtower_core.recovery.SoakRecord>
+needs { std.sys.Fs } fails { HistoryError } {
+    let sql = """
+SELECT container_name, container_id, image_ref, old_image_id, new_image_id, updated_at, soak_until
+FROM soak_records
+ORDER BY container_name ASC
+"""
+    let rs = try {
+        store.db.query(sql)?
+    } catch {
+        err => fail HistoryError.Db { msg: bsqlite.error_text(err) },
+    }
+    let out: Vec<bloodtower_core.recovery.SoakRecord> = Vec.with_capacity(rs.len())
+    for i in 0..rs.len() {
+        out.push(bloodtower_core.recovery.SoakRecord {
+            container_name: cell_str(rs, i, 0),
+            container_id: cell_str(rs, i, 1),
+            image_ref: cell_str(rs, i, 2),
+            old_image_id: cell_str(rs, i, 3),
+            new_image_id: cell_str(rs, i, 4),
+            updated_at: cell_i64(rs, i, 5),
+            soak_until: cell_i64(rs, i, 6),
+        })
+    }
+    out
+}
+
+/// Insert an escalation incident row and return its SQLite rowid.
+pub fn HistoryStore.insert_incident(
+    mut store: HistoryStore,
+    rec: IncidentRecord,
+) -> i64 needs { std.sys.Fs } fails { HistoryError } {
+    let sql = """
+INSERT INTO incidents (
+    timestamp, event_type, severity, container_name, container_id, image,
+    reason, rollback_status, escalated, escalation_result, logs_tail
+) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+"""
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.Int(rec.timestamp),
+        bsqlite.OwnedVal.text(rec.event_type),
+        bsqlite.OwnedVal.text(rec.severity),
+        bsqlite.OwnedVal.text(rec.container_name),
+        bsqlite.OwnedVal.text(rec.container_id),
+        bsqlite.OwnedVal.text(rec.image),
+        bsqlite.OwnedVal.text(rec.reason),
+        bsqlite.OwnedVal.text(rec.rollback_status),
+        bsqlite.OwnedVal.Int(if rec.escalated { 1 } else { 0 }),
+        bsqlite.OwnedVal.text(rec.escalation_result),
+        bsqlite.OwnedVal.text(rec.logs_tail),
+    ]
+    try {
+        let _ = store.db.exec_params(sql, params)?
+    } catch {
+        err => fail HistoryError.Db { msg: bsqlite.error_text(err) },
+    }
+    store.db.last_insert_rowid()
+}
+
+/// Fetch the most recent `limit` escalation incidents (newest first).
+pub fn HistoryStore.recent_incidents(
+    mut store: HistoryStore,
+    limit: u64,
+) -> Vec<IncidentRecord> needs { std.sys.Fs } fails { HistoryError } {
+    let sql = """
+SELECT id, timestamp, event_type, severity, container_name, container_id, image,
+       reason, rollback_status, escalated, escalation_result, logs_tail
+FROM incidents
+ORDER BY id DESC
+LIMIT ?1
+"""
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(limit.to_i64())]
+    let rs = try {
+        store.db.query_params(sql, params)?
+    } catch {
+        err => fail HistoryError.Db { msg: bsqlite.error_text(err) },
+    }
+    let out: Vec<IncidentRecord> = Vec.with_capacity(rs.len())
+    for i in 0..rs.len() {
+        out.push(IncidentRecord {
+            id: cell_i64(rs, i, 0),
+            timestamp: cell_i64(rs, i, 1),
+            event_type: cell_str(rs, i, 2),
+            severity: cell_str(rs, i, 3),
+            container_name: cell_str(rs, i, 4),
+            container_id: cell_str(rs, i, 5),
+            image: cell_str(rs, i, 6),
+            reason: cell_str(rs, i, 7),
+            rollback_status: cell_str(rs, i, 8),
+            escalated: cell_i64(rs, i, 9) != 0,
+            escalation_result: cell_str(rs, i, 10),
+            logs_tail: cell_str(rs, i, 11),
         })
     }
     out

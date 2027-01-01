@@ -108,3 +108,53 @@ needs { http.Client } {
         .Err(err) => .Err("webhook request failed: ${err}"),
     }
 }
+
+/// Deliver a signed (when `secret` is configured) escalation incident payload to a webhook URL.
+pub fn send_escalation_webhook(
+    raw_url: str,
+    secret: Option<str>,
+    incident: bloodtower_core.recovery.EscalationIncident,
+    timeout_ms: u64,
+) -> Result<(), str>
+needs { http.Client } {
+    let url = raw_url.trim()
+    if url.is_empty() {
+        return .Ok(())
+    }
+    let event_type = incident.event_type.clone()
+    let container = incident.container.clone()
+    let payload = bloodtower_core.recovery.build_escalation_json(incident)
+    let headers: Vec<(str, str)> = [
+        ("Content-Type", "application/json"),
+        ("User-Agent", "BloodTower/${bloodtower_core.VERSION}"),
+        ("X-BloodTower-Event", event_type),
+        ("X-BloodTower-Container", container),
+    ]
+    if secret is .Some(sec) {
+        if !sec.is_empty() {
+            let sig = bloodtower_core.recovery.sign_hmac_sha256_header(sec, payload.clone())
+            headers.push(("X-BloodTower-Signature", sig))
+        }
+    }
+    let opts = http.RequestOptions {
+        headers,
+        timeout: .Some(http.ClientTimeout {
+            connect_ms: timeout_ms,
+            headers_ms: timeout_ms,
+            total_ms: timeout_ms,
+            idle_ms: timeout_ms,
+        }),
+        max_response_bytes: .Some(65536),
+    }
+    let res = try http.Client.post(url, http.ClientBody.Json { data: payload }, opts)
+    match res {
+        .Ok(resp) => {
+            if resp.status >= 200u16 && resp.status < 300u16 {
+                .Ok(())
+            } else {
+                .Err("escalation webhook returned HTTP ${resp.status}")
+            }
+        }
+        .Err(err) => .Err("escalation webhook request failed: ${err}"),
+    }
+}

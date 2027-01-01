@@ -1,8 +1,16 @@
 # BloodTower
 
-**BloodTower** (`v0.1.0`) is an open-source, first-party [Blood](https://blood-lang.org) drop-in replacement for [Watchtower](https://github.com/nickfedor/watchtower) — built as a companion reference project to [BitBlood](https://github.com/rogersau/bitblood).
+**BloodTower** (`v0.2.0`) is an open-source, first-party [Blood](https://blood-lang.org) drop-in replacement for [Watchtower](https://github.com/nickfedor/watchtower) — built as a companion reference project to [BitBlood](https://github.com/rogersau/bitblood).
 
-It watches Docker containers over `/var/run/docker.sock`, pulls updated OCI images on a 5- or 6-field timezone-aware cron schedule, losslessly recreates updated containers (preserving mounts, env, ports, GPU `DeviceRequests`, networks, labels, and restart policies), verifies running/healthcheck status with **automatic rollback** on failure, persists update history in `bsqlite`, sends optional webhook notifications, and serves a minimal built-in dark Web UI + JSON API.
+It watches Docker containers over `/var/run/docker.sock`, pulls updated OCI images on a 5- or 6-field timezone-aware cron schedule, losslessly recreates updated containers (preserving mounts, env, ports, GPU `DeviceRequests`, networks, labels, and restart policies), verifies running/healthcheck status with **automatic rollback** on failure, persists update history in `bsqlite`, sends optional webhook notifications, and serves an upgraded built-in dark Web UI + JSON API.
+
+### v0.2.0 Recovery & Escalation Features
+
+- **Watchdog auto-heal** — periodic health checks (`--watchdog-interval`, default 30s) auto-restart containers that are `unhealthy`, `restarting`, OOM-killed, or exited non-zero, with exponential backoff (30s → 300s) and a per-container circuit breaker (`--max-restarts`, `--no-autoheal`). BloodTower never auto-restarts itself.
+- **Post-update soak & delayed rollback** — with `--cleanup`, the previous image is retained for `--soak-secs` (default 900s, persisted in SQLite across daemon restarts). If the updated container becomes unhealthy inside the soak window, the watchdog rolls it back to the previous image; if it stays healthy, the old image is cleaned up after the window.
+- **Startup orphan recovery** — on daemon startup, orphaned `<name>.bloodtower-old-*` backups left by an interrupted update are restored when the primary is missing/broken, or removed when the primary is healthy and running.
+- **Shared-network cascade recreate** — when a parent container referenced by `network_mode: container:<parent>` is replaced, dependent containers are automatically recreated to follow the new parent container ID.
+- **HMAC-signed escalation webhooks** — incidents (failed/rolled-back updates, delayed rollbacks, circuit breaker trips, manual rollbacks, test escalations) are persisted in SQLite and optionally POSTed via `--escalation-webhook` with `X-BloodTower-Event`, `X-BloodTower-Container`, and `X-BloodTower-Signature: sha256=<hmac>` (`--escalation-secret`), including decoded Docker logs and health diagnostics.
 
 ## Architecture
 
@@ -10,8 +18,8 @@ BloodTower follows the Blood pure-core / capability-isolated daemon split:
 
 | Package | Capabilities | Responsibilities |
 |---|---|---|
-| `packages/bloodtower_core` | `caps: []` (0 lint findings) | Watchtower + BloodTower env/label config & filtering, dependency + self-update ordering, 5/6-field cron parser/evaluator with TZ/DST support, HTTP/1.1 + Docker Engine API models & lossless container-recreate payload builder, pure update & automatic rollback state machine verified with `pkg/verify` |
-| `packages/bloodtower` | `std.sys.Host`, `http`, `tls`, `bsqlite` | Native HTTP/1.1 client over Unix domain socket (`std.sys.Unix`), `bsqlite` history store (`runs` & `container_events`), optional generic JSON / Discord webhook notifications (`http.ClientFetch`), built-in dark Web UI & JSON API (`http.App` on `:8080`), CLI & scheduler daemon |
+| `packages/bloodtower_core` | `caps: []` (0 lint findings) | Watchtower + BloodTower env/label config & filtering, dependency + self-update ordering, 5/6-field cron parser/evaluator with TZ/DST support, HTTP/1.1 + Docker Engine API models & lossless container-recreate payload builder, pure update & automatic rollback state machine, pure watchdog/soak/orphan-recovery/escalation logic verified with `pkg/verify` |
+| `packages/bloodtower` | `std.sys.Host`, `http`, `tls`, `bsqlite` | Native HTTP/1.1 client over Unix domain socket (`std.sys.Unix`), `bsqlite` history store (`runs`, `container_events`, `soak_records` & `incidents`), optional generic JSON / Discord webhook notifications, signed escalation webhooks (`http.ClientFetch`), built-in dark Web UI & JSON API (`http.App` on `:8080`), CLI, scheduler daemon & watchdog |
 
 ### Automatic Rollback Safety Invariants
 
@@ -47,6 +55,13 @@ The pure `bloodtower_core.updater.UpdateMachine` is verified with both randomize
 | — | `BLOODTOWER_PORT` | `8080` | Web UI & JSON API port |
 | — | `BLOODTOWER_BIND` | `0.0.0.0` | Web UI & JSON API bind IP |
 | — | `BLOODTOWER_DB` | `/data/bloodtower.db` | SQLite history database path |
+| — | `BLOODTOWER_AUTOHEAL` | `true` | Enable watchdog auto-heal restarts |
+| — | `BLOODTOWER_WATCHDOG_INTERVAL` | `30` | Watchdog tick interval (`30`, `30s`, `1m`) |
+| — | `BLOODTOWER_MAX_RESTARTS` | `3` | Max auto-heal restarts per container within the restart window before the circuit breaker opens |
+| — | `BLOODTOWER_RESTART_WINDOW` | `900` | Rolling restart window (`900`, `15m`) |
+| — | `BLOODTOWER_SOAK_SECONDS` | `900` | Post-update soak window before old-image cleanup / delayed rollback (`0` disables) |
+| — | `BLOODTOWER_ESCALATION_WEBHOOK_URL` | — | Escalation incident webhook URL |
+| — | `BLOODTOWER_ESCALATION_SECRET` | — | HMAC-SHA256 signing secret for `X-BloodTower-Signature` |
 
 ### Container Labels
 
@@ -62,19 +77,30 @@ Both Watchtower (`com.centurylinklabs.watchtower.*`) and BloodTower (`com.bloodt
 
 ## Web UI & JSON API
 
-Served natively via `http.App` on port `8080` (configurable with `--port`):
+Served natively via `http.App` on port `8080` (configurable with `--port`). The upgraded v0.2.0 dark dashboard shows the version badge, Docker status, **Auto-Heal & Soak** card, **Escalation Webhook** status badge, **Test Escalation**, **Check Now (Dry Run)**, and **Run Update Now** buttons, a containers table with per-container **Update**, **Restart**, **Logs** (inline dark log modal), and **Rollback** actions, plus **Recent Incidents & Escalations** and **Recent Events** tables:
 
-- `GET /` — Built-in dark status dashboard with container inventory, history log, and manual dry-run / update buttons.
-- `GET /health` — Health check endpoint (`{"status":"ok","version":"0.1.0","docker_connected":true,"running":false}`).
-- `GET /api/status` — Current schedule, next run epoch, policy flags, last run summary, and managed container list.
+- `GET /` — Built-in dark dashboard and controls.
+- `GET /health` — Health check endpoint (`{"status":"ok","version":"0.2.0","docker_connected":true,"running":false}`).
+- `GET /api/status` — Schedule, policy flags, auto-heal/soak/watchdog/escalation counters, last run summary, and managed container inventory.
 - `GET /api/history` — Recent update runs and per-container events from SQLite (`bsqlite`).
-- `POST /api/run` — Trigger an immediate check (`?dry_run=true` or JSON body `{"dry_run":true}`).
+- `GET /api/incidents` — Recent escalation incidents (`{"incidents":[...]}`).
+- `GET /api/logs?id=<id>&tail=80` — Fetch decoded recent Docker logs for a container via the main-thread broker (returns `{"id":"...","logs":"..."}`, `400`, or `504`).
+- `POST /api/run?dry_run=true` — Trigger an immediate check/update cycle (`202` accepted).
+- `POST /api/container/update?name=<name>&dry_run=false` — Update a single container (`202`).
+- `POST /api/container/restart?id=<id>` — Restart a single container (`202`).
+- `POST /api/container/rollback?name=<name>` — Manually roll back a soaked container to its previous image (`202`).
+- `POST /api/test-escalation` — Send a synthetic test escalation incident to verify webhook integration (`202`).
 
 ## CLI Usage
 
 ```sh
 # Daemon mode (uses WATCHTOWER_* / BLOODTOWER_* env vars + CLI overrides)
-bloodtower --socket /var/run/docker.sock --port 8080 --db /data/bloodtower.db
+bloodtower --socket /var/run/docker.sock --port 8080 --db /data/bloodtower.db \
+  --watchdog-interval 30 --soak-secs 900 --max-restarts 3 \
+  --escalation-webhook https://hooks.example/bloodtower --escalation-secret "$SECRET"
+
+# Disable watchdog auto-heal restarts
+bloodtower --no-autoheal
 
 # Single dry-run check and exit
 bloodtower --run-once --dry-run --label-enable

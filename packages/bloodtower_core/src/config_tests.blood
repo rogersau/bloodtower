@@ -189,3 +189,87 @@ test "property: order_containers preserves length and always places self last" {
         ordered.len() == n && ordered[n - 1].is_self
     }
 }
+
+test "auto-recovery and escalation env vars parse with defaults" {
+    let defaults = config_from_env(Map.new())
+    assert defaults.autoheal
+    assert defaults.watchdog_interval_secs == 30
+    assert defaults.max_restarts == 3
+    assert defaults.restart_window_secs == 900
+    assert defaults.soak_secs == 900
+    assert defaults.escalation_webhook_url == .None
+    assert defaults.escalation_secret == .None
+
+    let env: Map<str, str> = Map.new()
+    env.insert("BLOODTOWER_AUTOHEAL", "false")
+    env.insert("BLOODTOWER_WATCHDOG_INTERVAL", "45s")
+    env.insert("BLOODTOWER_MAX_RESTARTS", "5")
+    env.insert("BLOODTOWER_RESTART_WINDOW", "10m")
+    env.insert("BLOODTOWER_SOAK_SECONDS", "1200s")
+    env.insert("BLOODTOWER_ESCALATION_WEBHOOK_URL", "https://hooks.example.invalid/escalate")
+    env.insert("BLOODTOWER_ESCALATION_SECRET", "topsecret")
+    let cfg = config_from_env(env)
+    assert !cfg.autoheal
+    assert cfg.watchdog_interval_secs == 45
+    assert cfg.max_restarts == 5
+    assert cfg.restart_window_secs == 600
+    assert cfg.soak_secs == 1200
+    assert cfg.escalation_webhook_url == .Some("https://hooks.example.invalid/escalate")
+    assert cfg.escalation_secret == .Some("topsecret")
+}
+
+test "container_autoheal_enabled respects label precedence and disable list" {
+    let base_cfg = TowerConfig {}
+    let plain = ContainerSummary {
+        id: "aaaa11112222",
+        name: "/plain",
+        image: "img:latest",
+        image_id: "sha256:1",
+        state: "running",
+    }
+    assert container_autoheal_enabled(base_cfg, plain)
+
+    let off_cfg = TowerConfig { autoheal: false }
+    assert !container_autoheal_enabled(off_cfg, plain)
+
+    // Legacy willfarrell/autoheal label enables even when global is off.
+    let labels_legacy: Map<str, str> = Map.new()
+    labels_legacy.insert(bloodtower_core.LABEL_AUTOHEAL_LEGACY.clone(), "true")
+    let legacy = ContainerSummary {
+        id: "bbbb11112222",
+        name: "/legacy",
+        image: "img:latest",
+        image_id: "sha256:2",
+        state: "running",
+        labels: labels_legacy,
+    }
+    assert container_autoheal_enabled(off_cfg, legacy)
+
+    // BloodTower label takes precedence over legacy label.
+    let labels_both: Map<str, str> = Map.new()
+    labels_both.insert(bloodtower_core.LABEL_AUTOHEAL_LEGACY.clone(), "true")
+    labels_both.insert(bloodtower_core.LABEL_BT_AUTOHEAL.clone(), "false")
+    let both = ContainerSummary {
+        id: "cccc11112222",
+        name: "/both",
+        image: "img:latest",
+        image_id: "sha256:3",
+        state: "running",
+        labels: labels_both,
+    }
+    assert !container_autoheal_enabled(base_cfg, both)
+
+    // Disabled containers are never auto-healed even with explicit enable label.
+    let labels_enable: Map<str, str> = Map.new()
+    labels_enable.insert(bloodtower_core.LABEL_BT_AUTOHEAL.clone(), "true")
+    let disabled = ContainerSummary {
+        id: "dddd11112222",
+        name: "/disabled",
+        image: "img:latest",
+        image_id: "sha256:4",
+        state: "running",
+        labels: labels_enable,
+    }
+    let deny_cfg = TowerConfig { disable_containers: ["disabled"] }
+    assert !container_autoheal_enabled(deny_cfg, disabled)
+}

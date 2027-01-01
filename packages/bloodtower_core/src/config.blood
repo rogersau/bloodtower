@@ -24,6 +24,13 @@ pub struct TowerConfig {
     pub webhook_url: Option<str> = .None,
     pub disable_containers: Vec<str> = [],
     pub target_containers: Vec<str> = [],
+    pub autoheal: bool = true,
+    pub watchdog_interval_secs: u64 = 30,
+    pub max_restarts: u64 = 3,
+    pub restart_window_secs: u64 = 900,
+    pub soak_secs: u64 = 900,
+    pub escalation_webhook_url: Option<str> = .None,
+    pub escalation_secret: Option<str> = .None,
 }
 
 /// Summary of a Docker container used for filtering and dependency ordering.
@@ -139,7 +146,66 @@ pub fn config_from_env(env: Map<str, str>) -> TowerConfig {
         cfg.disable_containers = split_csv_or_spaces(raw)
     }
 
+    // Auto-recovery, watchdog, soak, and escalation settings.
+    if lookup_nonempty(env, "BLOODTOWER_AUTOHEAL") is .Some(v) {
+        if bloodtower_core.parse_bool_str(v) is .Some(parsed) {
+            cfg.autoheal = parsed
+        }
+    }
+    if lookup_nonempty(env, "BLOODTOWER_WATCHDOG_INTERVAL") is .Some(t) {
+        if parse_duration_secs(t) is .Some(secs) {
+            if secs > 0 { cfg.watchdog_interval_secs = secs }
+        }
+    }
+    if lookup_nonempty(env, "BLOODTOWER_MAX_RESTARTS") is .Some(v) {
+        if parse_u64_str(v) is .Some(n) {
+            cfg.max_restarts = n
+        }
+    }
+    if lookup_nonempty(env, "BLOODTOWER_RESTART_WINDOW") is .Some(t) {
+        if parse_duration_secs(t) is .Some(secs) {
+            if secs > 0 { cfg.restart_window_secs = secs }
+        }
+    }
+    if lookup_nonempty(env, "BLOODTOWER_SOAK_SECONDS") is .Some(t) {
+        if parse_duration_secs(t) is .Some(secs) {
+            cfg.soak_secs = secs
+        }
+    }
+    if lookup_nonempty(env, "BLOODTOWER_ESCALATION_WEBHOOK_URL") is .Some(url) {
+        cfg.escalation_webhook_url = .Some(url)
+    }
+    if lookup_nonempty(env, "BLOODTOWER_ESCALATION_SECRET") is .Some(secret) {
+        cfg.escalation_secret = .Some(secret)
+    }
+
     cfg
+}
+
+/// Whether watchdog auto-heal is enabled for a container.
+/// Explicit labels take precedence: `com.bloodtower.autoheal` > `autoheal` > `cfg.autoheal`.
+/// Containers explicitly disabled via config are never auto-healed.
+pub fn container_autoheal_enabled(cfg: TowerConfig, c: ContainerSummary) -> bool {
+    let norm_name = bloodtower_core.normalize_container_name(c.name)
+    for i in 0..cfg.disable_containers.len() {
+        let dis = bloodtower_core.normalize_container_name(cfg.disable_containers[i])
+        if dis == norm_name || dis == c.id {
+            return false
+        }
+    }
+    if c.labels.get_view(bloodtower_core.LABEL_BT_AUTOHEAL) is .Some(v) {
+        if bloodtower_core.parse_bool_str(v.to_owned()) is .Some(parsed) {
+            return parsed
+        }
+        return cfg.autoheal
+    }
+    if c.labels.get_view(bloodtower_core.LABEL_AUTOHEAL_LEGACY) is .Some(v) {
+        if bloodtower_core.parse_bool_str(v.to_owned()) is .Some(parsed) {
+            return parsed
+        }
+        return cfg.autoheal
+    }
+    cfg.autoheal
 }
 
 /// Normalize `unix:///var/run/docker.sock` or raw socket paths.

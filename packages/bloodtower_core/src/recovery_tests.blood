@@ -1,0 +1,741 @@
+namespace bloodtower_core.recovery
+
+priv fn healthy_snap(name: str) -> ContainerHealthSnapshot {
+    ContainerHealthSnapshot {
+        id: "cid-123",
+        name: name.clone(),
+        image_ref: "repo/app:latest",
+        image_id: "sha256:new",
+        running: true,
+        state_status: "running",
+        health_status: .Some("healthy"),
+        exit_code: 0,
+        oom_killed: false,
+        restart_count: 0,
+        autoheal_enabled: true,
+        is_self: false,
+    }
+}
+
+priv fn broken_snap(name: str) -> ContainerHealthSnapshot {
+    ContainerHealthSnapshot {
+        id: "cid-123",
+        name: name.clone(),
+        image_ref: "repo/app:latest",
+        image_id: "sha256:new",
+        running: true,
+        state_status: "running",
+        health_status: .Some("unhealthy"),
+        exit_code: 0,
+        oom_killed: false,
+        restart_count: 0,
+        autoheal_enabled: true,
+        is_self: false,
+    }
+}
+
+priv fn rec(name: str) -> RestartRecord {
+    RestartRecord { container_name: name.clone() }
+}
+
+priv fn active_soak(until: i64) -> SoakRecord {
+    SoakRecord {
+        container_name: "svc",
+        container_id: "cid-123",
+        image_ref: "repo/app:latest",
+        old_image_id: "sha256:old",
+        new_image_id: "sha256:new",
+        updated_at: 1000,
+        soak_until: until,
+    }
+}
+
+test "compute_backoff_secs follows exponential 30/60/120/240 capped at 300" {
+    assert compute_backoff_secs(0) == 30
+    assert compute_backoff_secs(1) == 30
+    assert compute_backoff_secs(2) == 60
+    assert compute_backoff_secs(3) == 120
+    assert compute_backoff_secs(4) == 240
+    assert compute_backoff_secs(5) == 300
+    assert compute_backoff_secs(64) == 300
+}
+
+test "watchdog healthy container returns Healthy and resets escalation when clean" {
+    let r = RestartRecord { container_name: "svc", escalated: true }
+    let action = evaluate_watchdog(healthy_snap("svc"), .None, mut r, 1000, 3, 900)
+    assert action == WatchdogAction.Healthy
+    assert !r.escalated
+    assert r.timestamps.is_empty()
+}
+
+test "watchdog detects unhealthy, OOM, restarting, and nonzero exit states" {
+    // Healthcheck unhealthy -> immediate first AutoRestart.
+    let r1 = rec("svc")
+    let a1 = evaluate_watchdog(broken_snap("svc"), .None, mut r1, 1000, 3, 900)
+    assert a1 == WatchdogAction.AutoRestart {
+        attempt: 1,
+        backoff_secs: 30,
+        reason: "healthcheck unhealthy",
+    }
+    assert r1.timestamps.len() == 1
+    assert r1.last_attempt_at == 1000
+
+    // OOMKilled while not running.
+    let oom = ContainerHealthSnapshot {
+        id: "cid-123",
+        name: "svc",
+        image_ref: "repo/app:latest",
+        image_id: "sha256:new",
+        running: false,
+        state_status: "exited",
+        exit_code: 137,
+        oom_killed: true,
+    }
+    let r2 = rec("svc")
+    let a2 = evaluate_watchdog(oom, .None, mut r2, 1000, 3, 900)
+    assert a2 is WatchdogAction.AutoRestart { .. }
+    if a2 is WatchdogAction.AutoRestart { reason, .. } {
+        assert reason.contains("OOMKilled") && reason.contains("137")
+    }
+
+    // Restarting (crash-looping) state.
+    let looping = ContainerHealthSnapshot {
+        id: "cid-123",
+        name: "svc",
+        image_ref: "repo/app:latest",
+        image_id: "sha256:new",
+        running: true,
+        state_status: "restarting",
+    }
+    let r3 = rec("svc")
+    let a3 = evaluate_watchdog(looping, .None, mut r3, 1000, 3, 900)
+    assert a3 is WatchdogAction.AutoRestart { .. }
+    if a3 is WatchdogAction.AutoRestart { reason, .. } {
+        assert reason.contains("restarting")
+    }
+
+    // Non-zero exit.
+    let exited = ContainerHealthSnapshot {
+        id: "cid-123",
+        name: "svc",
+        image_ref: "repo/app:latest",
+        image_id: "sha256:new",
+        running: false,
+        state_status: "exited",
+        exit_code: 1,
+    }
+    let r4 = rec("svc")
+    let a4 = evaluate_watchdog(exited, .None, mut r4, 1000, 3, 900)
+    assert a4 is WatchdogAction.AutoRestart { .. }
+    if a4 is WatchdogAction.AutoRestart { reason, .. } {
+        assert reason.contains("exited with code 1")
+    }
+
+    // Clean exit 0 is not considered broken.
+    let clean_exit = ContainerHealthSnapshot {
+        id: "cid-123",
+        name: "svc",
+        image_ref: "repo/app:latest",
+        image_id: "sha256:new",
+        running: false,
+        state_status: "exited",
+        exit_code: 0,
+    }
+    let r5 = rec("svc")
+    assert evaluate_watchdog(clean_exit, .None, mut r5, 1000, 3, 900) == WatchdogAction.Healthy
+}
+
+test "watchdog never restarts self or autoheal-disabled containers" {
+    let self_snap = ContainerHealthSnapshot {
+        id: "self",
+        name: "bloodtower",
+        image_ref: "bloodtower:local",
+        image_id: "sha256:x",
+        running: true,
+        state_status: "running",
+        health_status: .Some("unhealthy"),
+        is_self: true,
+    }
+    let r1 = rec("bloodtower")
+    assert evaluate_watchdog(self_snap, .None, mut r1, 1000, 3, 900) == WatchdogAction.Healthy
+    assert r1.timestamps.is_empty()
+
+    let no_heal = ContainerHealthSnapshot {
+        id: "cid-123",
+        name: "svc",
+        image_ref: "repo/app:latest",
+        image_id: "sha256:new",
+        running: true,
+        state_status: "running",
+        health_status: .Some("unhealthy"),
+        autoheal_enabled: false,
+    }
+    let r2 = rec("svc")
+    assert evaluate_watchdog(no_heal, .None, mut r2, 1000, 3, 900) == WatchdogAction.Healthy
+    assert r2.timestamps.is_empty()
+}
+
+test "watchdog backoff waits then retries and circuit breaker trips and resets" {
+    let r = rec("svc")
+    let s = broken_snap("svc")
+    let a1 = evaluate_watchdog(s, .None, mut r, 1000, 2, 900)
+    assert a1 == WatchdogAction.AutoRestart { attempt: 1, backoff_secs: 30, reason: "healthcheck unhealthy" }
+
+    // Too soon for second attempt: 30s backoff after attempt 1.
+    let w1 = evaluate_watchdog(s, .None, mut r, 1010, 2, 900)
+    assert w1 == WatchdogAction.WaitBackoff { retry_at: 1030, reason: "healthcheck unhealthy" }
+
+    let a2 = evaluate_watchdog(s, .None, mut r, 1040, 2, 900)
+    assert a2 == WatchdogAction.AutoRestart { attempt: 2, backoff_secs: 60, reason: "healthcheck unhealthy" }
+    assert r.timestamps.len() == 2
+
+    // Third failure within window trips circuit breaker open for window_secs.
+    let trip = evaluate_watchdog(s, .None, mut r, 1100, 2, 900)
+    assert trip == WatchdogAction.CircuitOpenEscalate {
+        failures_in_window: 2,
+        reason: "healthcheck unhealthy",
+    }
+    assert r.escalated
+    assert r.circuit_open_until == 2000
+
+    // While open, only waits.
+    let open_wait = evaluate_watchdog(s, .None, mut r, 1500, 2, 900)
+    assert open_wait == WatchdogAction.WaitBackoff {
+        retry_at: 2000,
+        reason: "circuit breaker open",
+    }
+
+    // After circuit expiry old timestamps prune and healing resumes.
+    let a3 = evaluate_watchdog(s, .None, mut r, 2000, 2, 900)
+    assert a3 == WatchdogAction.AutoRestart { attempt: 1, backoff_secs: 30, reason: "healthcheck unhealthy" }
+    assert r.timestamps.len() == 1
+}
+
+test "watchdog delayed rollback inside soak, cleanup at expiry, and no rollback past soak" {
+    let soak = active_soak(5000)
+    let r1 = rec("svc")
+    let rb = evaluate_watchdog(broken_snap("svc"), .Some(soak.clone()), mut r1, 1200, 3, 900)
+    assert rb == WatchdogAction.DelayedRollback {
+        old_image_id: "sha256:old",
+        reason: "healthcheck unhealthy",
+    }
+
+    // Healthy inside soak -> do nothing yet.
+    let r2 = rec("svc")
+    let still = evaluate_watchdog(healthy_snap("svc"), .Some(soak.clone()), mut r2, 1200, 3, 900)
+    assert still == WatchdogAction.Healthy
+
+    // Healthy at/after soak expiry -> cleanup old image.
+    let r3 = rec("svc")
+    let cleanup = evaluate_watchdog(healthy_snap("svc"), .Some(soak.clone()), mut r3, 5000, 3, 900)
+    assert cleanup == WatchdogAction.CleanupSoakedImage { old_image_id: "sha256:old" }
+
+    // Broken at/after soak expiry -> delayed rollback must NOT fire; normal autoheal applies.
+    let r4 = rec("svc")
+    let after = evaluate_watchdog(broken_snap("svc"), .Some(soak.clone()), mut r4, 5000, 3, 900)
+    assert after is WatchdogAction.AutoRestart { .. }
+    assert !(after is WatchdogAction.DelayedRollback { .. })
+
+    // Same old and new image id disables rollback.
+    let same_soak = SoakRecord {
+        container_name: "svc",
+        container_id: "cid-123",
+        image_ref: "repo/app:latest",
+        old_image_id: "sha256:new",
+        new_image_id: "sha256:new",
+        updated_at: 1000,
+        soak_until: 5000,
+    }
+    let r5 = rec("svc")
+    let no_rb = evaluate_watchdog(broken_snap("svc"), .Some(same_soak), mut r5, 1200, 3, 900)
+    assert no_rb is WatchdogAction.AutoRestart { .. }
+}
+
+test "watchdog prunes timestamps older than rolling window" {
+    let r = RestartRecord {
+        container_name: "svc",
+        timestamps: [100, 200, 950],
+        last_attempt_at: 950,
+    }
+    let action = evaluate_watchdog(broken_snap("svc"), .None, mut r, 1000, 3, 900)
+    // Window cutoff = 100; timestamps 100,200,950 all >= 100, so this is attempt 4 but max is 3 -> trip.
+    assert action is WatchdogAction.CircuitOpenEscalate { .. }
+    let r2 = RestartRecord {
+        container_name: "svc",
+        timestamps: [50, 100],
+        last_attempt_at: 100,
+    }
+    let action2 = evaluate_watchdog(broken_snap("svc"), .None, mut r2, 1000, 3, 900)
+    assert action2 is WatchdogAction.AutoRestart { .. }
+    assert r2.timestamps.len() == 2
+    assert r2.timestamps[0] == 100
+}
+
+test "orphan recovery parses backup names and restores or cleans stale backups" {
+    assert parse_backup_original_name("/duckdns.bloodtower-old-abc123") == .Some("duckdns")
+    assert parse_backup_original_name("jellyfin.bloodtower-old-1") == .Some("jellyfin")
+    assert parse_backup_original_name("/duckdns") == .None
+    assert parse_backup_original_name("/.bloodtower-old-abc") == .None
+    assert parse_backup_original_name("/duckdns.bloodtower-old-") == .None
+
+    // Running sibling -> remove stale backup.
+    let backup_running = bloodtower_core.config.ContainerSummary {
+        id: "bak-1",
+        name: "/duckdns.bloodtower-old-aaa111",
+        image: "img",
+        image_id: "sha256:old",
+        state: "exited",
+    }
+    let primary_running = bloodtower_core.config.ContainerSummary {
+        id: "new-1",
+        name: "/duckdns",
+        image: "img",
+        image_id: "sha256:new",
+        state: "running",
+    }
+    let p1 = plan_orphan_recovery([backup_running, primary_running])
+    assert p1.len() == 1
+    assert p1[0] == OrphanPlan.RemoveStaleBackup {
+        backup_id: "bak-1",
+        original_name: "duckdns",
+    }
+
+    // Existing but stopped sibling -> restore backup.
+    let backup_stopped = bloodtower_core.config.ContainerSummary {
+        id: "bak-2",
+        name: "/jellyfin.bloodtower-old-bbb222",
+        image: "img",
+        image_id: "sha256:old",
+        state: "exited",
+    }
+    let primary_stopped = bloodtower_core.config.ContainerSummary {
+        id: "new-2",
+        name: "/jellyfin",
+        image: "img",
+        image_id: "sha256:new",
+        state: "exited",
+    }
+    let p2 = plan_orphan_recovery([backup_stopped, primary_stopped])
+    assert p2.len() == 1
+    assert p2[0] == OrphanPlan.RestoreBackup {
+        backup_id: "bak-2",
+        original_name: "jellyfin",
+        broken_primary_id: .Some("new-2"),
+    }
+
+    // Missing sibling -> restore backup with no primary.
+    let backup_orphan = bloodtower_core.config.ContainerSummary {
+        id: "bak-3",
+        name: "/sonarr.bloodtower-old-ccc333",
+        image: "img",
+        image_id: "sha256:old",
+        state: "exited",
+    }
+    let p3 = plan_orphan_recovery([backup_orphan])
+    assert p3.len() == 1
+    assert p3[0] == OrphanPlan.RestoreBackup {
+        backup_id: "bak-3",
+        original_name: "sonarr",
+        broken_primary_id: .None,
+    }
+}
+
+test "find_network_dependents matches full id, short id, and normalized name" {
+    let parent = bloodtower_core.config.ContainerSummary {
+        id: "aaaabbbbccccddddeeeeffff1111222233334444555566667777888899990000",
+        name: "/bloodvpn",
+        image: "vpn:local",
+        image_id: "sha256:v",
+        state: "running",
+        network_mode: "bridge",
+    }
+    let by_full = bloodtower_core.config.ContainerSummary {
+        id: "dep-1",
+        name: "/transmission",
+        image: "tr:local",
+        image_id: "sha256:t",
+        state: "running",
+        network_mode: "container:aaaabbbbccccddddeeeeffff1111222233334444555566667777888899990000",
+    }
+    let by_short = bloodtower_core.config.ContainerSummary {
+        id: "dep-2",
+        name: "/qbittorrent",
+        image: "qb:local",
+        image_id: "sha256:q",
+        state: "running",
+        network_mode: "container:aaaabbbbcccc",
+    }
+    let by_name = bloodtower_core.config.ContainerSummary {
+        id: "dep-3",
+        name: "/sonarr",
+        image: "so:local",
+        image_id: "sha256:s",
+        state: "running",
+        network_mode: "container:bloodvpn",
+    }
+    let unrelated = bloodtower_core.config.ContainerSummary {
+        id: "dep-4",
+        name: "/jellyfin",
+        image: "jf:local",
+        image_id: "sha256:j",
+        state: "running",
+        network_mode: "bridge",
+    }
+    let self_ct = bloodtower_core.config.ContainerSummary {
+        id: "self",
+        name: "/bloodtower",
+        image: "bt:local",
+        image_id: "sha256:b",
+        state: "running",
+        network_mode: "container:bloodvpn",
+        is_self: true,
+    }
+    let deps = find_network_dependents(
+        [parent, by_full, by_short, by_name, unrelated, self_ct],
+        "aaaabbbbccccddddeeeeffff1111222233334444555566667777888899990000",
+        "/bloodvpn",
+    )
+    assert deps.len() == 3
+    assert deps[0].id == "dep-1"
+    assert deps[1].id == "dep-2"
+    assert deps[2].id == "dep-3"
+}
+
+test "escalation JSON serializes and escapes all fields" {
+    let inc = EscalationIncident {
+        event_type: "circuit_open",
+        severity: "critical",
+        container: "jellyfin",
+        container_id: "cid-123",
+        image: "lscr.io/linuxserver/jellyfin:latest",
+        old_digest: "sha256:old",
+        new_digest: "sha256:new",
+        reason: "healthcheck \"unhealthy\"\nline2",
+        exit_code: 137,
+        oom_killed: true,
+        health_status: "unhealthy",
+        health_log: "probe failed",
+        rollback_status: "not_needed",
+        compose_project: "media",
+        compose_service: "jellyfin",
+        logs_tail: "error\\path\tline",
+        timestamp: 1700000000,
+    }
+    let json_str = build_escalation_json(inc)
+    let cur = std.json.Cursor.new(std.bytes.of_str(json_str))
+    assert cur.str_or("event_type", "")? == "circuit_open"
+    assert cur.str_or("severity", "")? == "critical"
+    assert cur.str_or("container", "")? == "jellyfin"
+    assert cur.str_or("container_id", "")? == "cid-123"
+    assert cur.str_or("image", "")? == "lscr.io/linuxserver/jellyfin:latest"
+    assert cur.str_or("old_digest", "")? == "sha256:old"
+    assert cur.str_or("new_digest", "")? == "sha256:new"
+    assert cur.str_or("reason", "")? == "healthcheck \"unhealthy\"\nline2"
+    assert cur.i64_or("exit_code", 0)? == 137
+    assert cur.bool_or("oom_killed", false)?
+    assert cur.str_or("health_status", "")? == "unhealthy"
+    assert cur.str_or("health_log", "")? == "probe failed"
+    assert cur.str_or("rollback_status", "")? == "not_needed"
+    assert cur.str_or("compose_project", "")? == "media"
+    assert cur.str_or("compose_service", "")? == "jellyfin"
+    assert cur.str_or("logs_tail", "")? == "error\\path\tline"
+    assert cur.i64_or("timestamp", 0)? == 1700000000
+}
+
+test "HMAC-SHA256 escalation signature matches RFC 4231 test vector" {
+    let sig = sign_hmac_sha256_header("Jefe", "what do ya want for nothing?")
+    assert sig == "sha256=5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+    // Empty body still yields a valid 64-hex-char signature.
+    let sig2 = sign_hmac_sha256_header("secret", "")
+    assert sig2.starts_with("sha256=")
+    assert sig2.len() == 7 + 64
+}
+
+test "property: circuit breaker bounds restarts and delayed rollback respects soak_until" {
+    verify.property(verify.TrialOptions { seed: 4242, trials: 200 }) { mut t =>
+        let max_restarts = t.uint_span(1, 4)
+        let window_secs = t.uint_span(120, 1800)
+        let soak_until = 1000 + t.uint_span(0, 1200).to_i64()
+        let soak_kind = t.uint_span(0, 2)
+        let soak: Option<SoakRecord> = if soak_kind == 1 {
+            .Some(active_soak(soak_until))
+        } else if soak_kind == 2 {
+            .Some(SoakRecord {
+                container_name: "svc",
+                container_id: "cid-123",
+                image_ref: "repo/app:latest",
+                old_image_id: "sha256:new",
+                new_image_id: "sha256:new",
+                updated_at: 1000,
+                soak_until,
+            })
+        } else {
+            .None
+        }
+
+        let r = rec("svc")
+        let now: i64 = 1000
+        let restart_times: Vec<i64> = []
+        for _step in 0..18u64 {
+            now += t.uint_span(1, 500).to_i64()
+            let action = evaluate_watchdog(broken_snap("svc"), soak, mut r, now, max_restarts, window_secs)
+            if action is WatchdogAction.AutoRestart { .. } {
+                restart_times.push(now)
+                let window_start = now - window_secs.to_i64()
+                let count: u64 = 0
+                for k in 0..restart_times.len() {
+                    if restart_times[k] >= window_start { count += 1 }
+                }
+                if count > max_restarts { return false }
+            }
+            if action is WatchdogAction.DelayedRollback { .. } {
+                if soak_kind != 1 { return false }
+                if now >= soak_until { return false }
+            }
+            // At most max_restarts timestamps are ever retained in the rolling window.
+            if r.timestamps.len() > max_restarts { return false }
+        }
+        true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exhaustive state-space model checking of watchdog / circuit-breaker behavior
+// ---------------------------------------------------------------------------
+
+priv const MODEL_MAX_RESTARTS: u64 = 2
+priv const MODEL_WINDOW_SECS: u64 = 120
+
+@derive(Copy, Eq, Hash, Show)
+priv struct WatchdogModelState {
+    now_bucket: u8,
+    ts_mask: u32,
+    last_attempt_at: i64,
+    circuit_until: i64,
+    escalated: bool,
+    broken: bool,
+    soak_mode: u8,
+    last_outcome: u8,
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum WatchdogModelAct {
+    Advance,
+    Run,
+    ToggleBroken,
+    CycleSoak,
+}
+
+@derive(Copy)
+priv struct WatchdogVerifyModel {}
+
+priv fn model_now(s: WatchdogModelState) -> i64 {
+    60 + s.now_bucket.to_i64() * 60
+}
+
+priv fn model_ts_mask(rec: RestartRecord) -> u32 {
+    let mask: u32 = 0u32
+    for i in 0..rec.timestamps.len() {
+        let ts = rec.timestamps[i]
+        if ts >= 60 && ts <= 300 {
+            let idx = ((ts - 60) / 60).to_u32()
+            mask |= (1u32 << idx)
+        }
+    }
+    mask
+}
+
+priv fn model_rec(s: WatchdogModelState) -> RestartRecord {
+    let ts: Vec<i64> = []
+    for i in 0..5u64 {
+        if (s.ts_mask & (1u32 << i.to_u32())) != 0u32 {
+            ts.push(60 + i.to_i64() * 60)
+        }
+    }
+    RestartRecord {
+        container_name: "svc",
+        timestamps: ts,
+        last_attempt_at: s.last_attempt_at,
+        circuit_open_until: s.circuit_until,
+        escalated: s.escalated,
+    }
+}
+
+priv fn model_count_bits(mask: u32) -> u64 {
+    let n: u64 = 0
+    for i in 0..5u32 {
+        if (mask & (1u32 << i)) != 0u32 { n += 1 }
+    }
+    n
+}
+
+impl verify.Model<WatchdogModelState, WatchdogModelAct> for WatchdogVerifyModel {
+    fn init(_m: WatchdogVerifyModel, mut out: Vec<WatchdogModelState>) {
+        out.push(WatchdogModelState {
+            now_bucket: 0,
+            ts_mask: 0u32,
+            last_attempt_at: 0,
+            circuit_until: 0,
+            escalated: false,
+            broken: true,
+            soak_mode: 0,
+            last_outcome: 0,
+        })
+    }
+
+    fn actions(_m: WatchdogVerifyModel, s: WatchdogModelState, mut out: Vec<WatchdogModelAct>) {
+        out.push(WatchdogModelAct.Run)
+        if s.now_bucket < 4 {
+            out.push(WatchdogModelAct.Advance)
+        }
+        out.push(WatchdogModelAct.ToggleBroken)
+        out.push(WatchdogModelAct.CycleSoak)
+    }
+
+    fn step(_m: WatchdogVerifyModel, s: WatchdogModelState, a: WatchdogModelAct) -> Option<WatchdogModelState> {
+        match a {
+            WatchdogModelAct.Advance => {
+                if s.now_bucket >= 4 {
+                    return .None
+                }
+                .Some(WatchdogModelState {
+                    now_bucket: s.now_bucket + 1u8,
+                    ts_mask: s.ts_mask,
+                    last_attempt_at: s.last_attempt_at,
+                    circuit_until: s.circuit_until,
+                    escalated: s.escalated,
+                    broken: s.broken,
+                    soak_mode: s.soak_mode,
+                    last_outcome: 0,
+                })
+            }
+            WatchdogModelAct.ToggleBroken => {
+                .Some(WatchdogModelState {
+                    now_bucket: s.now_bucket,
+                    ts_mask: s.ts_mask,
+                    last_attempt_at: s.last_attempt_at,
+                    circuit_until: s.circuit_until,
+                    escalated: s.escalated,
+                    broken: !s.broken,
+                    soak_mode: s.soak_mode,
+                    last_outcome: 0,
+                })
+            }
+            WatchdogModelAct.CycleSoak => {
+                let next_mode: u8 = if s.soak_mode == 2 { 0 } else { s.soak_mode + 1 }
+                .Some(WatchdogModelState {
+                    now_bucket: s.now_bucket,
+                    ts_mask: s.ts_mask,
+                    last_attempt_at: s.last_attempt_at,
+                    circuit_until: s.circuit_until,
+                    escalated: s.escalated,
+                    broken: s.broken,
+                    soak_mode: next_mode,
+                    last_outcome: 0,
+                })
+            }
+            WatchdogModelAct.Run => {
+                let now = model_now(s)
+                let soak: Option<SoakRecord> = if s.soak_mode == 1 {
+                    .Some(SoakRecord {
+                        container_name: "svc",
+                        container_id: "c1",
+                        image_ref: "img",
+                        old_image_id: "old",
+                        new_image_id: "new",
+                        updated_at: 60,
+                        soak_until: 1000000,
+                    })
+                } else if s.soak_mode == 2 {
+                    .Some(SoakRecord {
+                        container_name: "svc",
+                        container_id: "c1",
+                        image_ref: "img",
+                        old_image_id: "old",
+                        new_image_id: "new",
+                        updated_at: 60,
+                        soak_until: 60,
+                    })
+                } else {
+                    .None
+                }
+                let snap = ContainerHealthSnapshot {
+                    id: "c1",
+                    name: "svc",
+                    image_ref: "img",
+                    image_id: "new",
+                    running: true,
+                    state_status: "running",
+                    health_status: if s.broken { .Some("unhealthy") } else { .Some("healthy") },
+                    exit_code: 0,
+                    oom_killed: false,
+                    restart_count: 0,
+                    autoheal_enabled: true,
+                    is_self: false,
+                }
+                let r = model_rec(s)
+                let action = evaluate_watchdog(snap, soak, mut r, now, MODEL_MAX_RESTARTS, MODEL_WINDOW_SECS)
+                let outcome: u8 = match action {
+                    WatchdogAction.Healthy => 1,
+                    WatchdogAction.WaitBackoff { .. } => 2,
+                    WatchdogAction.AutoRestart { .. } => 3,
+                    WatchdogAction.DelayedRollback { .. } => 4,
+                    WatchdogAction.CircuitOpenEscalate { .. } => 5,
+                    WatchdogAction.CleanupSoakedImage { .. } => 6,
+                }
+                .Some(WatchdogModelState {
+                    now_bucket: s.now_bucket,
+                    ts_mask: model_ts_mask(r),
+                    last_attempt_at: r.last_attempt_at,
+                    circuit_until: r.circuit_open_until,
+                    escalated: r.escalated,
+                    broken: s.broken,
+                    soak_mode: s.soak_mode,
+                    last_outcome: outcome,
+                })
+            }
+        }
+    }
+
+    fn check(_m: WatchdogVerifyModel, s: WatchdogModelState, mut broken: Vec<verify.FailureId>) {
+        let now = model_now(s)
+        let count = model_count_bits(s.ts_mask)
+        if count > MODEL_MAX_RESTARTS {
+            broken.push(verify.FailureId.invariant("restart_budget", verify.FailureKind.Custom("too many restarts in window")))
+        }
+        if s.last_outcome == 5 {
+            // CircuitOpenEscalate must open the circuit and mark escalation.
+            if !s.escalated || s.circuit_until <= now || count < MODEL_MAX_RESTARTS {
+                broken.push(verify.FailureId.invariant("circuit_escalation", verify.FailureKind.Custom("circuit escalation inconsistent")))
+            }
+        }
+        if s.last_outcome == 4 {
+            // Delayed rollback may only fire while soak is active (never expired).
+            if s.soak_mode != 1 {
+                broken.push(verify.FailureId.invariant("soak_rollback_window", verify.FailureKind.Custom("delayed rollback outside soak window")))
+            }
+        }
+        if s.last_outcome == 3 {
+            // AutoRestart must respect an open circuit and must not preempt an active soak rollback.
+            if s.circuit_until > now && s.circuit_until > 0 {
+                broken.push(verify.FailureId.invariant("circuit_blocks_restart", verify.FailureKind.Custom("restart while circuit open")))
+            }
+            if s.soak_mode == 1 {
+                broken.push(verify.FailureId.invariant("soak_precedes_restart", verify.FailureKind.Custom("restart during active soak")))
+            }
+            if count == 0 {
+                broken.push(verify.FailureId.invariant("restart_recorded", verify.FailureKind.Custom("restart not recorded")))
+            }
+        }
+    }
+}
+
+test "verify model: exhaustive watchdog and circuit-breaker state-space safety" {
+    let spec = verify.spec<WatchdogVerifyModel, WatchdogModelState, WatchdogModelAct>(WatchdogVerifyModel {})
+    let space = spec.explore(verify.ExploreOptions {
+        name: "bloodtower_watchdog_safety",
+        max_states: .Some(20000),
+    })
+    assert space.is_exhausted()
+    assert space.states_len() > 50
+}

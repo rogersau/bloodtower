@@ -1,6 +1,6 @@
 namespace bloodtower_core
 
-pub const VERSION: str = "0.1.0"
+pub const VERSION: str = "0.2.0"
 
 // Watchtower-compatible label keys.
 pub const LABEL_WT_ENABLE: str = "com.centurylinklabs.watchtower.enable"
@@ -19,6 +19,8 @@ pub const LABEL_BT_SCOPE: str = "com.bloodtower.scope"
 pub const LABEL_BT_STOP_SIGNAL: str = "com.bloodtower.stop-signal"
 pub const LABEL_BT_NO_PULL: str = "com.bloodtower.no-pull"
 pub const LABEL_BT_NO_RESTART: str = "com.bloodtower.no-restart"
+pub const LABEL_BT_AUTOHEAL: str = "com.bloodtower.autoheal"
+pub const LABEL_AUTOHEAL_LEGACY: str = "autoheal"
 
 /// Parse common truthy/falsy string values used in Docker labels and env vars.
 pub fn parse_bool_str(raw: str) -> Option<bool> {

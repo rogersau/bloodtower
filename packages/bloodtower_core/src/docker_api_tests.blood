@@ -126,3 +126,122 @@ test "build_recreate_payload skips NetworkingConfig for host and container netwo
     assert payload.contains("NET_ADMIN")
     assert p_cur.opt_field("NetworkingConfig")?.is_none()
 }
+
+test "inspect parser extracts exit code, oom, restarts, health log, compose labels" {
+    let inspect = """
+{
+  "Id": "abcdef0123456789",
+  "Name": "/jellyfin",
+  "Image": "sha256:img1",
+  "RestartCount": 4,
+  "State": {
+    "Status": "exited",
+    "Running": false,
+    "ExitCode": 137,
+    "OOMKilled": true,
+    "Health": {
+      "Status": "unhealthy",
+      "Log": [
+        { "Start": "t1", "End": "t2", "ExitCode": 1, "Output": "first probe failed" },
+        { "Start": "t3", "End": "t4", "ExitCode": 1, "Output": "latest probe failed\\n" }
+      ]
+    }
+  },
+  "Config": {
+    "Image": "lscr.io/linuxserver/jellyfin:latest",
+    "Labels": {
+      "com.docker.compose.project": "media",
+      "com.docker.compose.service": "jellyfin"
+    }
+  },
+  "HostConfig": { "NetworkMode": "media_default" }
+}
+"""
+    let info = parse_container_inspect(inspect)?
+    assert info.exit_code == 137
+    assert info.oom_killed
+    assert info.restart_count == 4
+    assert info.health_status == .Some("unhealthy")
+    assert info.health_log == "latest probe failed\n"
+    assert info.compose_project == "media"
+    assert info.compose_service == "jellyfin"
+}
+
+test "restart/logs paths and multiplexed vs plain log stream decoding" {
+    assert restart_container_path("abc123", 15) == "/containers/abc123/restart?t=15"
+    assert container_logs_path("abc123", 200) == "/containers/abc123/logs?stdout=1&stderr=1&tail=200"
+
+    // Docker multiplexed frames: stdout "hello\n" then stderr "oops\n".
+    let raw = std.bytes.Bytes.with_capacity(64)
+    raw.push_byte(1u8)
+    raw.push_byte(0u8)
+    raw.push_byte(0u8)
+    raw.push_byte(0u8)
+    raw.push_byte(0u8)
+    raw.push_byte(0u8)
+    raw.push_byte(0u8)
+    raw.push_byte(6u8)
+    raw.push_str("hello\n")
+    raw.push_byte(2u8)
+    raw.push_byte(0u8)
+    raw.push_byte(0u8)
+    raw.push_byte(0u8)
+    raw.push_byte(0u8)
+    raw.push_byte(0u8)
+    raw.push_byte(0u8)
+    raw.push_byte(5u8)
+    raw.push_str("oops\n")
+    let decoded = decode_docker_log_stream(raw.view_of())
+    assert decoded == "hello\noops\n"
+
+    // Plain TTY stream passes through lossily.
+    let plain = decode_docker_log_stream(std.bytes.of_str("plain log line\nsecond\n"))
+    assert plain == "plain log line\nsecond\n"
+    assert decode_docker_log_stream(std.bytes.of_str("")) == ""
+}
+
+test "build_recreate_payload_with_overrides rewrites only HostConfig.NetworkMode" {
+    let inspect = """
+{
+  "Id": "11223344556677889900aabbccddeeff",
+  "Name": "/transmission",
+  "Image": "sha256:old",
+  "State": { "Status": "running", "Running": true },
+  "Config": {
+    "Hostname": "112233445566",
+    "Image": "haugene/transmission:latest",
+    "Labels": { "com.bloodtower.enable": "true" }
+  },
+  "HostConfig": {
+    "NetworkMode": "container:oldvpnid",
+    "Binds": ["/mnt/media:/data"],
+    "RestartPolicy": { "Name": "unless-stopped" }
+  },
+  "NetworkSettings": { "Networks": {} }
+}
+"""
+    let payload = build_recreate_payload_with_overrides(inspect, "haugene/transmission:latest", .Some("container:newvpnid"))?
+    assert payload.contains("\"NetworkMode\":\"container:newvpnid\"")
+    assert !payload.contains("oldvpnid")
+    assert payload.contains("/mnt/media:/data")
+    assert payload.contains("unless-stopped")
+    assert payload.contains("\"Image\":\"haugene/transmission:latest\"")
+    let cur = std.json.Cursor.new(std.bytes.of_str(payload))
+    let .Some(hc) = cur.opt_field("HostConfig")? else {
+        assert false
+        return
+    }
+    assert hc.str_or("NetworkMode", "")? == "container:newvpnid"
+    assert cur.opt_field("NetworkingConfig")?.is_none()
+
+    // No override preserves the original verbatim payload.
+    let original = build_recreate_payload(inspect, "haugene/transmission:latest")?
+    let orig_cur = std.json.Cursor.new(std.bytes.of_str(original))
+    let .Some(orig_hc) = orig_cur.opt_field("HostConfig")? else {
+        assert false
+        return
+    }
+    assert orig_hc.str_or("NetworkMode", "")? == "container:oldvpnid"
+    let via_none = build_recreate_payload_with_overrides(inspect, "haugene/transmission:latest", .None)?
+    assert via_none == original
+}

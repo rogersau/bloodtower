@@ -26,6 +26,13 @@ pub struct TowerRuntimeState {
     pub last_run: Option<bloodtower.history.RunRecord> = .None,
     pub managed: Vec<ManagedContainerView> = [],
     pub last_error: str = "",
+    pub autoheal_enabled: bool = true,
+    pub soak_secs: u64 = 900,
+    pub watchdog_restarts_total: u64 = 0,
+    pub delayed_rollbacks_total: u64 = 0,
+    pub escalations_sent: u64 = 0,
+    pub active_soaks: u64 = 0,
+    pub escalation_configured: bool = false,
 }
 
 /// Result of executing one full update cycle.
@@ -34,6 +41,39 @@ pub struct CycleResult {
     pub run: bloodtower.history.RunRecord,
     pub events: Vec<bloodtower.history.ContainerEventRecord>,
     pub managed: Vec<ManagedContainerView>,
+    pub soak_records: Vec<bloodtower_core.recovery.SoakRecord> = [],
+    pub incidents: Vec<bloodtower_core.recovery.EscalationIncident> = [],
+    pub true_managed: Vec<ManagedContainerView> = [],
+}
+
+/// Result of one watchdog evaluation/execution tick.
+@derive(Eq, Show)
+pub struct WatchdogTickResult {
+    pub restarts: u64 = 0,
+    pub rollbacks: u64 = 0,
+    pub cleanups: u64 = 0,
+    pub incidents: Vec<bloodtower_core.recovery.EscalationIncident> = [],
+    pub active_soaks: u64 = 0,
+}
+
+priv struct UpdateExecution {
+    event: bloodtower.history.ContainerEventRecord,
+    soak: Option<bloodtower_core.recovery.SoakRecord> = .None,
+    updated_from_id: str = "",
+    updated_to_id: str = "",
+    updated_name: str = "",
+}
+
+priv struct CascadeOutcome {
+    events: Vec<bloodtower.history.ContainerEventRecord> = [],
+    incidents: Vec<bloodtower_core.recovery.EscalationIncident> = [],
+}
+
+priv struct CascadeFailureContext {
+    id: str,
+    name: str,
+    image: str,
+    image_id: str,
 }
 
 /// Return current Unix epoch seconds from `std.sys.Clock.wall()`.
@@ -65,8 +105,31 @@ pub fn execute_cycle(
     health_poll_ms: u64,
 ) -> CycleResult
 needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+    execute_cycle_full(
+        cfg,
+        client,
+        trigger,
+        override_dry_run,
+        self_id_hint,
+        health_poll_ms,
+        false,
+    )
+}
+
+/// Execute one complete cycle, optionally deferring old-image cleanup for the soak window.
+pub fn execute_cycle_full<D: std.Show + ?Discard>(
+    cfg: bloodtower_core.config.TowerConfig,
+    client: bloodtower.docker_unix.DockerClient,
+    trigger: str,
+    override_dry_run: bool,
+    self_id_hint: str,
+    health_poll_ms: u64,
+    defer_cleanup_for_soak: D,
+) -> CycleResult
+needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
     let started_at = now_unix_secs()
     let effective_dry_run = cfg.monitor_only || override_dry_run
+    let soak_defer = std.text.show(defer_cleanup_for_soak) == "true"
     let run = bloodtower.history.RunRecord {
         started_at,
         finished_at: started_at,
@@ -75,6 +138,9 @@ needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
     }
     let events: Vec<bloodtower.history.ContainerEventRecord> = []
     let managed: Vec<ManagedContainerView> = []
+    let true_managed: Vec<ManagedContainerView> = []
+    let soak_records: Vec<bloodtower_core.recovery.SoakRecord> = []
+    let incidents: Vec<bloodtower_core.recovery.EscalationIncident> = []
 
     // 1. List containers.
     let list_res = try client.list_containers(cfg.include_stopped, self_id_hint)
@@ -84,7 +150,14 @@ needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
             run.finished_at = now_unix_secs()
             run.error = err.describe()
             run.failed = 1
-            return CycleResult { run, events, managed }
+            return CycleResult {
+                run,
+                events,
+                managed,
+                soak_records,
+                incidents,
+                true_managed,
+            }
         }
     }
 
@@ -96,6 +169,7 @@ needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
         monitor_only: effective_dry_run,
         ..cfg.clone()
     }
+    let cascaded_ids: Vec<str> = []
     for i in 0..ordered.len() {
         let c = ordered[i]
         let pol = bloodtower_core.config.evaluate_container(eval_cfg, c)
@@ -112,40 +186,108 @@ needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
             policy: pol_label,
             is_self: c.is_self,
         })
+        let true_pol = bloodtower_core.config.evaluate_container(cfg, c)
+        let true_label = match true_pol.decision {
+            bloodtower_core.config.FilterDecision.Update => "update",
+            bloodtower_core.config.FilterDecision.MonitorOnly => "monitor-only",
+            bloodtower_core.config.FilterDecision.Skip { reason } => "skip: ${reason}",
+        }
+        true_managed.push(ManagedContainerView {
+            id: bloodtower_core.short_id(c.id),
+            name: bloodtower_core.normalize_container_name(c.name),
+            image: c.image.clone(),
+            state: c.state.clone(),
+            policy: true_label,
+            is_self: c.is_self,
+        })
 
         match pol.decision {
             bloodtower_core.config.FilterDecision.Skip { .. } => {
                 continue
             }
             bloodtower_core.config.FilterDecision.Update | bloodtower_core.config.FilterDecision.MonitorOnly => {
+                if vec_contains_str(cascaded_ids, c.id) {
+                    continue
+                }
                 run.scanned += 1
                 let is_monitor = pol.decision == bloodtower_core.config.FilterDecision.MonitorOnly
-                let ev = update_single_container(
+                let exec = update_single_container(
                     cfg,
                     client,
                     c,
                     pol,
                     is_monitor,
                     health_poll_ms,
+                    soak_defer,
                 )
-                if ev.outcome == "updated" {
-                    run.updated += 1
-                } else if ev.outcome == "skipped" {
-                    run.skipped += 1
-                } else if ev.outcome == "dry_run" {
-                    run.dry_run_updates += 1
-                } else if ev.outcome == "rolled_back" {
-                    run.rolled_back += 1
-                } else {
-                    run.failed += 1
+                let UpdateExecution {
+                    event: ev,
+                    soak,
+                    updated_from_id,
+                    updated_to_id,
+                    updated_name,
+                } = exec
+                if ev.outcome == "rolled_back" || ev.outcome == "failed" {
+                    let now_i = now_unix_secs()
+                    let (event_type, severity, rollback_status) = if ev.outcome == "rolled_back" {
+                        ("update_rollback", "warning", "rolled_back")
+                    } else {
+                        ("update_failed", "error", "failed")
+                    }
+                    let inc = client.capture_incident(
+                        event_type,
+                        severity,
+                        ev.container_id,
+                        ev.container_name,
+                        ev.image,
+                        ev.old_digest,
+                        ev.new_digest,
+                        ev.detail,
+                        rollback_status,
+                        now_i,
+                    )
+                    incidents.push(inc)
+                }
+                count_event_outcome(mut run, ev.outcome)
+                if soak is .Some(sk) {
+                    soak_records.push(sk)
                 }
                 events.push(ev)
+
+                // Cascade shared-network dependents to the new parent container ID.
+                if !updated_from_id.is_empty() && !updated_to_id.is_empty() && updated_from_id != updated_to_id {
+                    let cascade = cascade_network_dependents(
+                        cfg,
+                        client,
+                        raw_containers,
+                        updated_from_id,
+                        updated_to_id,
+                        updated_name,
+                        health_poll_ms,
+                        mut cascaded_ids,
+                    )
+                    for ci in 0..cascade.events.len() {
+                        let cev = cascade.events[ci].clone()
+                        count_event_outcome(mut run, cev.outcome)
+                        events.push(cev)
+                    }
+                    for ii in 0..cascade.incidents.len() {
+                        incidents.push(cascade.incidents[ii].clone())
+                    }
+                }
             }
         }
     }
 
     run.finished_at = now_unix_secs()
-    CycleResult { run, events, managed }
+    CycleResult {
+        run,
+        events,
+        managed,
+        soak_records,
+        incidents,
+        true_managed,
+    }
 }
 
 priv fn update_single_container(
@@ -155,7 +297,8 @@ priv fn update_single_container(
     pol: bloodtower_core.config.ContainerPolicy,
     monitor_only: bool,
     health_poll_ms: u64,
-) -> bloodtower.history.ContainerEventRecord
+    defer_soak: bool,
+) -> UpdateExecution
 needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
     let norm_name = bloodtower_core.normalize_container_name(c.name)
     let ts = now_unix_secs()
@@ -165,7 +308,7 @@ needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
     let (inspect_raw, inspect_info) = match insp_res {
         .Ok(pair) => pair,
         .Err(err) => {
-            return bloodtower.history.ContainerEventRecord {
+            return only_event(bloodtower.history.ContainerEventRecord {
                 timestamp: ts,
                 container_name: norm_name,
                 container_id: bloodtower_core.short_id(c.id),
@@ -173,7 +316,7 @@ needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
                 old_digest: bloodtower_core.short_id(c.image_id),
                 outcome: "failed",
                 detail: "inspect container failed: ${err.describe()}",
-            }
+            })
         }
     }
 
@@ -196,7 +339,7 @@ needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
         if (try client.inspect_image(old_image_id)) is .Ok(cur_img) {
             if cur_img.repo_digests.is_empty() {
                 std.sys.Stdio.eprintln("bloodtower: [${norm_name}] skipped — local-only image (no registry digest)")
-                return bloodtower.history.ContainerEventRecord {
+                return only_event(bloodtower.history.ContainerEventRecord {
                     timestamp: now_unix_secs(),
                     container_name: norm_name,
                     container_id: bloodtower_core.short_id(inspect_info.id),
@@ -205,7 +348,7 @@ needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
                     new_digest: bloodtower_core.short_id(old_image_id),
                     outcome: "skipped",
                     detail: "local-only image (no registry digest)",
-                }
+                })
             }
             old_repo_digests = cur_img.repo_digests
         }
@@ -216,7 +359,7 @@ needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
     let recreate_payload = match recreate_payload_res {
         .Ok(p) => p,
         .Err(err) => {
-            return bloodtower.history.ContainerEventRecord {
+            return only_event(bloodtower.history.ContainerEventRecord {
                 timestamp: ts,
                 container_name: norm_name,
                 container_id: bloodtower_core.short_id(c.id),
@@ -224,7 +367,7 @@ needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
                 old_digest: bloodtower_core.short_id(old_image_id),
                 outcome: "failed",
                 detail: "failed building recreate payload: ${err}",
-            }
+            })
         }
     }
     let extra_nets: Vec<bloodtower_core.docker_api.ExtraNetworkAttachment> = try {
@@ -235,6 +378,7 @@ needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
         | bloodtower_core.docker_api.DockerApiError.MissingField { .. } => [],
     }
 
+    let soak_deferred = defer_soak && cfg.soak_secs > 0 && cfg.cleanup && !monitor_only
     let plan = bloodtower_core.updater.UpdatePlan {
         container_id: inspect_info.id.clone(),
         container_name: norm_name.clone(),
@@ -243,7 +387,7 @@ needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
         old_repo_digests,
         was_running: inspect_info.running,
         monitor_only,
-        cleanup: cfg.cleanup,
+        cleanup: cfg.cleanup && !soak_deferred,
         revive_stopped: cfg.revive_stopped,
         no_pull: pol.no_pull,
         no_restart: pol.no_restart,
@@ -366,36 +510,80 @@ needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
                 eff = mach.step(ev)
             }
             bloodtower_core.updater.UpdateEffect.Finish { outcome } => {
-                let (outcome_str, detail) = match outcome {
-                    bloodtower_core.updater.UpdateOutcome.SkippedUnchanged => ("skipped", "image digest unchanged"),
-                    bloodtower_core.updater.UpdateOutcome.DryRunUpdateAvailable => ("dry_run", "newer image available (monitor-only)"),
-                    bloodtower_core.updater.UpdateOutcome.Updated { cleaned_old_image } => {
-                        let d = if cleaned_old_image {
-                            "updated and removed old image"
-                        } else {
-                            "updated"
-                        }
-                        ("updated", d)
+                let now_done = now_unix_secs()
+                let outcome_str = ""
+                let detail = ""
+                let soak: Option<bloodtower_core.recovery.SoakRecord> = .None
+                match outcome {
+                    bloodtower_core.updater.UpdateOutcome.SkippedUnchanged => {
+                        outcome_str = "skipped"
+                        detail = "image digest unchanged"
                     }
-                    bloodtower_core.updater.UpdateOutcome.RolledBack { reason } => ("rolled_back", reason),
-                    bloodtower_core.updater.UpdateOutcome.Failed { reason, .. } => ("failed", reason),
+                    bloodtower_core.updater.UpdateOutcome.DryRunUpdateAvailable => {
+                        outcome_str = "dry_run"
+                        detail = "newer image available (monitor-only)"
+                    }
+                    bloodtower_core.updater.UpdateOutcome.Updated { cleaned_old_image } => {
+                        outcome_str = "updated"
+                        if soak_deferred {
+                            detail = "updated (soak active; old image retained)"
+                            let soak_until = now_done + cfg.soak_secs.to_i64()
+                            soak = .Some(bloodtower_core.recovery.SoakRecord {
+                                container_name: norm_name.clone(),
+                                container_id: mach.new_container_id.clone(),
+                                image_ref: image_ref.clone(),
+                                old_image_id: old_image_id.clone(),
+                                new_image_id: mach.new_image_id.clone(),
+                                updated_at: now_done,
+                                soak_until,
+                            })
+                        } else if cleaned_old_image {
+                            detail = "updated and removed old image"
+                        } else {
+                            detail = "updated"
+                        }
+                    }
+                    bloodtower_core.updater.UpdateOutcome.RolledBack { reason } => {
+                        outcome_str = "rolled_back"
+                        detail = reason.clone()
+                    }
+                    bloodtower_core.updater.UpdateOutcome.Failed { reason, .. } => {
+                        outcome_str = "failed"
+                        detail = reason.clone()
+                    }
                 }
                 std.sys.Stdio.eprintln("bloodtower: [${norm_name}] ${outcome_str} — ${detail}")
-                return bloodtower.history.ContainerEventRecord {
-                    timestamp: now_unix_secs(),
-                    container_name: norm_name,
+                let ev = bloodtower.history.ContainerEventRecord {
+                    timestamp: now_done,
+                    container_name: norm_name.clone(),
                     container_id: bloodtower_core.short_id(if mach.new_container_id.is_empty() { inspect_info.id } else { mach.new_container_id }),
                     image: image_ref,
                     old_digest: bloodtower_core.short_id(old_image_id),
                     new_digest: bloodtower_core.short_id(mach.new_image_id),
-                    outcome: outcome_str,
+                    outcome: outcome_str.clone(),
                     detail,
+                }
+                if outcome_str == "updated" {
+                    return UpdateExecution {
+                        event: ev,
+                        soak,
+                        updated_from_id: inspect_info.id.clone(),
+                        updated_to_id: mach.new_container_id.clone(),
+                        updated_name: norm_name.clone(),
+                    }
+                }
+                return UpdateExecution {
+                    event: ev,
+                    soak,
+                    updated_from_id: "",
+                    updated_to_id: "",
+                    updated_name: "",
                 }
             }
         }
     }
 
-    bloodtower.history.ContainerEventRecord {
+    only_event(bloodtower.history.ContainerEventRecord {
         timestamp: now_unix_secs(),
         container_name: norm_name,
         container_id: bloodtower_core.short_id(inspect_info.id),
@@ -403,5 +591,713 @@ needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
         old_digest: bloodtower_core.short_id(old_image_id),
         outcome: "failed",
         detail: "update state machine exceeded step guard",
+    })
+}
+
+priv fn only_event(ev: bloodtower.history.ContainerEventRecord) -> UpdateExecution {
+    UpdateExecution { event: ev.clone() }
+}
+
+priv fn count_event_outcome(mut run: bloodtower.history.RunRecord, outcome: str) {
+    if outcome == "updated" {
+        run.updated += 1
+    } else if outcome == "skipped" {
+        run.skipped += 1
+    } else if outcome == "dry_run" {
+        run.dry_run_updates += 1
+    } else if outcome == "rolled_back" {
+        run.rolled_back += 1
+    } else {
+        run.failed += 1
     }
+}
+
+priv fn vec_contains_str(xs: [str], needle: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn best_effort_remove_container(
+    client: bloodtower.docker_unix.DockerClient,
+    id: str,
+    context: str,
+) needs { std.sys.Unix, std.sys.Net, std.sys.Stdio } {
+    match (try client.remove_container(id, true)) {
+        .Ok(()) => {}
+        .Err(err) => {
+            std.sys.Stdio.eprintln("bloodtower: ${context} remove container '${id}' failed: ${err.describe()}")
+        }
+    }
+}
+
+priv fn best_effort_start_container(
+    client: bloodtower.docker_unix.DockerClient,
+    id: str,
+    should_start: bool,
+    context: str,
+) needs { std.sys.Unix, std.sys.Net, std.sys.Stdio } {
+    if should_start {
+        match (try client.start_container(id)) {
+            .Ok(()) => {}
+            .Err(err) => {
+                std.sys.Stdio.eprintln("bloodtower: ${context} start container '${id}' failed: ${err.describe()}")
+            }
+        }
+    }
+}
+
+priv fn restore_backup_container(
+    client: bloodtower.docker_unix.DockerClient,
+    old_id: str,
+    original_name: str,
+    was_running: bool,
+) needs { std.sys.Unix, std.sys.Net, std.sys.Stdio } {
+    match (try client.rename_container(old_id, original_name)) {
+        .Ok(()) => {}
+        .Err(err) => {
+            std.sys.Stdio.eprintln("bloodtower: restore rename '${old_id}' -> '${original_name}' failed: ${err.describe()}")
+        }
+    }
+    best_effort_start_container(client, old_id, was_running, "restore")
+}
+
+priv fn cascade_failure_pair(
+    client: bloodtower.docker_unix.DockerClient,
+    target: CascadeFailureContext,
+    reason: str,
+    restored: bool,
+    now: i64,
+) -> (bloodtower.history.ContainerEventRecord, bloodtower_core.recovery.EscalationIncident)
+needs { std.sys.Unix, std.sys.Net } {
+    let outcome = if restored { "rolled_back" } else { "failed" }
+    let event_type = if restored { "cascade_rollback" } else { "cascade_failed" }
+    let severity = if restored { "warning" } else { "error" }
+    let rollback_status = if restored { "rolled_back" } else { "failed" }
+    let short_digest = bloodtower_core.short_id(target.image_id)
+    let ev = bloodtower.history.ContainerEventRecord {
+        timestamp: now,
+        container_name: target.name.clone(),
+        container_id: bloodtower_core.short_id(target.id),
+        image: target.image.clone(),
+        old_digest: short_digest.clone(),
+        new_digest: short_digest.clone(),
+        outcome,
+        detail: reason.clone(),
+    }
+    let inc = client.capture_incident(
+        event_type,
+        severity,
+        target.id,
+        target.name,
+        target.image,
+        short_digest,
+        short_digest,
+        reason,
+        rollback_status,
+        now,
+    )
+    (ev, inc)
+}
+
+/// Recreate containers whose `NetworkMode=container:<parent>` points at a just-replaced parent.
+priv fn cascade_network_dependents(
+    cfg: bloodtower_core.config.TowerConfig,
+    client: bloodtower.docker_unix.DockerClient,
+    all_containers: [bloodtower_core.config.ContainerSummary],
+    parent_old_id: str,
+    parent_new_id: str,
+    parent_name: str,
+    health_poll_ms: u64,
+    mut cascaded_ids: Vec<str>,
+) -> CascadeOutcome
+needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+    let out = CascadeOutcome {}
+    let deps = bloodtower_core.recovery.find_network_dependents(all_containers, parent_old_id, parent_name)
+    for i in 0..deps.len() {
+        let dep = deps[i]
+        cascaded_ids.push(dep.id.clone())
+        let dep_name = bloodtower_core.normalize_container_name(dep.name)
+        let now = now_unix_secs()
+        let target = CascadeFailureContext {
+            id: dep.id.clone(),
+            name: dep_name.clone(),
+            image: dep.image.clone(),
+            image_id: dep.image_id.clone(),
+        }
+
+        let insp_res = try client.inspect_container_raw(dep.id)
+        let (raw, info) = match insp_res {
+            .Ok(pair) => pair,
+            .Err(err) => {
+                let reason = "cascade inspect failed: ${err.describe()}"
+                std.sys.Stdio.eprintln("bloodtower: [${dep_name}] ${reason}")
+                let (fev, finc) = cascade_failure_pair(client, target, reason, false, now)
+                out.events.push(fev)
+                out.incidents.push(finc)
+                continue
+            }
+        }
+
+        let old_dep_id = if info.id.is_empty() { dep.id.clone() } else { info.id.clone() }
+        let dep_img = if info.image_ref.is_empty() { dep.image.clone() } else { info.image_ref.clone() }
+        let dep_image_id = if info.image_id.is_empty() { dep.image_id.clone() } else { info.image_id.clone() }
+        target.id = old_dep_id.clone()
+        target.image = dep_img.clone()
+        target.image_id = dep_image_id.clone()
+        let was_running = info.running
+        let override_mode = "container:${parent_new_id}"
+        let payload_res = try bloodtower_core.docker_api.build_recreate_payload_with_overrides(
+            raw,
+            dep_img,
+            .Some(override_mode),
+        )
+        let payload = match payload_res {
+            .Ok(p) => p,
+            .Err(err) => {
+                let reason = "cascade build payload failed: ${err}"
+                std.sys.Stdio.eprintln("bloodtower: [${dep_name}] ${reason}")
+                let (fev, finc) = cascade_failure_pair(client, target, reason, false, now)
+                out.events.push(fev)
+                out.incidents.push(finc)
+                continue
+            }
+        }
+        let extra_nets: Vec<bloodtower_core.docker_api.ExtraNetworkAttachment> = try {
+            bloodtower_core.docker_api.extract_extra_networks(raw)?
+        } catch {
+            bloodtower_core.docker_api.DockerApiError.MalformedHttp { .. }
+            | bloodtower_core.docker_api.DockerApiError.MalformedJson { .. }
+            | bloodtower_core.docker_api.DockerApiError.MissingField { .. } => [],
+        }
+
+        if was_running {
+            match (try client.stop_container(old_dep_id, cfg.stop_timeout_secs, .None)) {
+                .Ok(()) => {}
+                .Err(err) => {
+                    let reason = "cascade stop failed: ${err.describe()}"
+                    std.sys.Stdio.eprintln("bloodtower: [${dep_name}] ${reason}")
+                    let (fev, finc) = cascade_failure_pair(client, target, reason, false, now)
+                    out.events.push(fev)
+                    out.incidents.push(finc)
+                    continue
+                }
+            }
+        }
+
+        let backup_name = "${dep_name}.bloodtower-old-${bloodtower_core.short_id(old_dep_id)}"
+        match (try client.rename_container(old_dep_id, backup_name)) {
+            .Ok(()) => {}
+            .Err(err) => {
+                let reason = "cascade rename old failed: ${err.describe()}"
+                best_effort_start_container(client, old_dep_id, was_running, "cascade")
+                std.sys.Stdio.eprintln("bloodtower: [${dep_name}] ${reason}")
+                let (fev, finc) = cascade_failure_pair(client, target, reason, was_running, now)
+                out.events.push(fev)
+                out.incidents.push(finc)
+                continue
+            }
+        }
+
+        let create_res = try client.create_container(dep_name.clone(), payload)
+        let new_dep_id = match create_res {
+            .Ok(nid) => nid,
+            .Err(err) => {
+                let reason = "cascade create failed: ${err.describe()}"
+                restore_backup_container(client, old_dep_id, dep_name.clone(), was_running)
+                std.sys.Stdio.eprintln("bloodtower: [${dep_name}] ${reason}")
+                let (fev, finc) = cascade_failure_pair(client, target, reason, true, now)
+                out.events.push(fev)
+                out.incidents.push(finc)
+                continue
+            }
+        }
+
+        let net_err = ""
+        for ni in 0..extra_nets.len() {
+            let en = extra_nets[ni]
+            if (try client.connect_network(en.network, new_dep_id, en.endpoint_json)) is .Err(err) {
+                net_err = "cascade connect network '${en.network}' failed: ${err.describe()}"
+                break
+            }
+        }
+        if !net_err.is_empty() {
+            best_effort_remove_container(client, new_dep_id.clone(), "cascade rollback")
+            restore_backup_container(client, old_dep_id, dep_name.clone(), was_running)
+            std.sys.Stdio.eprintln("bloodtower: [${dep_name}] ${net_err}")
+            let (fev, finc) = cascade_failure_pair(client, target, net_err, true, now)
+            out.events.push(fev)
+            out.incidents.push(finc)
+            continue
+        }
+
+        if was_running {
+            match (try client.start_container(new_dep_id.clone())) {
+                .Ok(()) => {}
+                .Err(err) => {
+                    let reason = "cascade start failed: ${err.describe()}"
+                    best_effort_remove_container(client, new_dep_id.clone(), "cascade rollback")
+                    restore_backup_container(client, old_dep_id, dep_name.clone(), was_running)
+                    std.sys.Stdio.eprintln("bloodtower: [${dep_name}] ${reason}")
+                    let (fev, finc) = cascade_failure_pair(client, target, reason, true, now)
+                    out.events.push(fev)
+                    out.incidents.push(finc)
+                    continue
+                }
+            }
+
+            match client.verify_container_healthy(new_dep_id.clone(), cfg.health_timeout_secs, health_poll_ms) {
+                .Ok(()) => {}
+                .Err(reason_raw) => {
+                    let reason = "cascade verify failed: ${reason_raw}"
+                    best_effort_remove_container(client, new_dep_id.clone(), "cascade rollback")
+                    restore_backup_container(client, old_dep_id, dep_name.clone(), was_running)
+                    std.sys.Stdio.eprintln("bloodtower: [${dep_name}] ${reason}")
+                    let (fev, finc) = cascade_failure_pair(client, target, reason, true, now)
+                    out.events.push(fev)
+                    out.incidents.push(finc)
+                    continue
+                }
+            }
+        }
+
+        best_effort_remove_container(client, old_dep_id, "cascade")
+        std.sys.Stdio.eprintln("bloodtower: [${dep_name}] cascaded recreate — now follows '${parent_name}'")
+        out.events.push(bloodtower.history.ContainerEventRecord {
+            timestamp: now_unix_secs(),
+            container_name: dep_name,
+            container_id: bloodtower_core.short_id(new_dep_id),
+            image: dep_img,
+            old_digest: bloodtower_core.short_id(dep_image_id),
+            new_digest: bloodtower_core.short_id(dep_image_id),
+            outcome: "updated",
+            detail: "recreated to follow shared-network parent '${parent_name}'",
+        })
+    }
+    out
+}
+
+/// Recover orphaned update backups (`<name>.bloodtower-old-*`) at daemon startup.
+pub fn run_orphan_recovery(
+    client: bloodtower.docker_unix.DockerClient,
+    self_id_hint: str,
+) -> Vec<str> needs { std.sys.Unix, std.sys.Net, std.sys.Stdio } {
+    let actions: Vec<str> = []
+    let list_res = try client.list_containers(true, self_id_hint)
+    let containers = match list_res {
+        .Ok(cs) => cs,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("bloodtower: orphan recovery list failed: ${err.describe()}")
+            return actions
+        }
+    }
+    let plans = bloodtower_core.recovery.plan_orphan_recovery(containers)
+    for i in 0..plans.len() {
+        match plans[i] {
+            bloodtower_core.recovery.OrphanPlan.RestoreBackup {
+                backup_id,
+                original_name,
+                broken_primary_id,
+            } => {
+                if broken_primary_id is .Some(pid) {
+                    match (try client.remove_container(pid, true)) {
+                        .Ok(()) => {}
+                        .Err(err) => {
+                            let msg = "orphan: failed to remove broken primary ${bloodtower_core.short_id(pid)}: ${err.describe()}"
+                            std.sys.Stdio.eprintln("bloodtower: ${msg}")
+                            actions.push(msg)
+                            continue
+                        }
+                    }
+                }
+                match (try client.rename_container(backup_id, original_name)) {
+                    .Ok(()) => {}
+                    .Err(err) => {
+                        let msg = "orphan: failed to restore backup ${bloodtower_core.short_id(backup_id)} as ${original_name}: ${err.describe()}"
+                        std.sys.Stdio.eprintln("bloodtower: ${msg}")
+                        actions.push(msg)
+                        continue
+                    }
+                }
+                match (try client.start_container(backup_id)) {
+                    .Ok(()) => {
+                        let msg = "restored backup ${bloodtower_core.short_id(backup_id)} as ${original_name}"
+                        std.sys.Stdio.eprintln("bloodtower: ${msg}")
+                        actions.push(msg)
+                    }
+                    .Err(err) => {
+                        let msg = "restored backup ${bloodtower_core.short_id(backup_id)} as ${original_name} but start failed: ${err.describe()}"
+                        std.sys.Stdio.eprintln("bloodtower: ${msg}")
+                        actions.push(msg)
+                    }
+                }
+            }
+            bloodtower_core.recovery.OrphanPlan.RemoveStaleBackup {
+                backup_id,
+                original_name,
+            } => {
+                match (try client.remove_container(backup_id, true)) {
+                    .Ok(()) => {
+                        let msg = "removed stale backup ${bloodtower_core.short_id(backup_id)} (primary ${original_name} healthy)"
+                        std.sys.Stdio.eprintln("bloodtower: ${msg}")
+                        actions.push(msg)
+                    }
+                    .Err(err) => {
+                        let msg = "orphan: failed to remove stale backup ${bloodtower_core.short_id(backup_id)}: ${err.describe()}"
+                        std.sys.Stdio.eprintln("bloodtower: ${msg}")
+                        actions.push(msg)
+                    }
+                }
+            }
+        }
+    }
+    actions
+}
+
+priv fn find_soak_index(soaks: [bloodtower_core.recovery.SoakRecord], name: str) -> Option<u64> {
+    for i in 0..soaks.len() {
+        if soaks[i].container_name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn drop_soak_record_at(
+    mut soaks: Vec<bloodtower_core.recovery.SoakRecord>,
+    idx_opt: Option<u64>,
+) needs { std.sys.Stdio } {
+    if idx_opt is .Some(idx) {
+        if idx < soaks.len() {
+            match (try soaks.remove(idx)) {
+                .Ok(_) => {}
+                .Err(_) => {
+                    std.sys.Stdio.eprintln("bloodtower: watchdog failed to drop soak record")
+                }
+            }
+        }
+    }
+}
+
+priv fn is_self_container_id(container_id: str, self_id_hint: str) -> bool {
+    let hint = self_id_hint.trim()
+    if hint.is_empty() || container_id.is_empty() {
+        return false
+    }
+    if container_id == hint {
+        return true
+    }
+    if hint.len() >= 12 && container_id.starts_with(hint) {
+        return true
+    }
+    false
+}
+
+/// Evaluate and execute one watchdog tick across all containers (autoheal, soak rollback, escalation).
+pub fn run_watchdog_tick(
+    cfg: bloodtower_core.config.TowerConfig,
+    client: bloodtower.docker_unix.DockerClient,
+    self_id_hint: str,
+    mut restart_map: Map<str, bloodtower_core.recovery.RestartRecord>,
+    mut soaks: Vec<bloodtower_core.recovery.SoakRecord>,
+    health_poll_ms: u64,
+) -> WatchdogTickResult
+needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+    let result = WatchdogTickResult {}
+    let now = now_unix_secs()
+    let list_res = try client.list_containers(true, self_id_hint)
+    let containers = match list_res {
+        .Ok(cs) => cs,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("bloodtower: watchdog list containers failed: ${err.describe()}")
+            result.active_soaks = soaks.len()
+            return result
+        }
+    }
+
+    for i in 0..containers.len() {
+        let c = containers[i]
+        let norm_name = bloodtower_core.normalize_container_name(c.name)
+        let insp_res = try client.inspect_container_raw(c.id)
+        let (_, info) = match insp_res {
+            .Ok(pair) => pair,
+            .Err(err) => {
+                std.sys.Stdio.eprintln("bloodtower: watchdog inspect [${norm_name}] failed: ${err.describe()}")
+                continue
+            }
+        }
+        let cid = if info.id.is_empty() { c.id.clone() } else { info.id.clone() }
+        let image_ref = if info.image_ref.is_empty() { c.image.clone() } else { info.image_ref.clone() }
+        let image_id = if info.image_id.is_empty() { c.image_id.clone() } else { info.image_id.clone() }
+        let autoheal_enabled = bloodtower_core.config.container_autoheal_enabled(cfg, c)
+        let is_self = c.is_self || is_self_container_id(cid, self_id_hint)
+        let snap = bloodtower_core.recovery.ContainerHealthSnapshot {
+            id: cid.clone(),
+            name: norm_name.clone(),
+            image_ref: image_ref.clone(),
+            image_id: image_id.clone(),
+            running: info.running,
+            state_status: if info.state_status.is_empty() { c.state.clone() } else { info.state_status.clone() },
+            health_status: info.health_status.clone(),
+            exit_code: info.exit_code,
+            oom_killed: info.oom_killed,
+            restart_count: info.restart_count,
+            autoheal_enabled,
+            is_self,
+        }
+
+        let soak_idx = find_soak_index(soaks, norm_name.clone())
+        let soak_opt: Option<bloodtower_core.recovery.SoakRecord> = match soak_idx {
+            .Some(idx) => .Some(soaks[idx].clone()),
+            .None => .None,
+        }
+        let rec = match restart_map.remove(norm_name.clone()) {
+            .Some(r) => r,
+            .None => bloodtower_core.recovery.RestartRecord { container_name: norm_name.clone() },
+        }
+        let action = bloodtower_core.recovery.evaluate_watchdog(
+            snap,
+            soak_opt,
+            mut rec,
+            now,
+            cfg.max_restarts,
+            cfg.restart_window_secs,
+        )
+        restart_map.insert(norm_name.clone(), rec)
+
+        match action {
+            bloodtower_core.recovery.WatchdogAction.Healthy => {}
+            bloodtower_core.recovery.WatchdogAction.WaitBackoff { .. } => {}
+            bloodtower_core.recovery.WatchdogAction.AutoRestart { attempt, backoff_secs, reason } => {
+                match (try client.restart_container(cid, cfg.stop_timeout_secs)) {
+                    .Ok(()) => {
+                        result.restarts += 1
+                        std.sys.Stdio.eprintln(
+                            "bloodtower: watchdog restarted [${norm_name}] (attempt ${attempt}, next backoff ${backoff_secs}s): ${reason}",
+                        )
+                    }
+                    .Err(err) => {
+                        std.sys.Stdio.eprintln(
+                            "bloodtower: watchdog restart failed [${norm_name}]: ${err.describe()}",
+                        )
+                    }
+                }
+            }
+            bloodtower_core.recovery.WatchdogAction.DelayedRollback { old_image_id, reason } => {
+                let rb_res = rollback_container_to_image(
+                    client,
+                    cid,
+                    old_image_id,
+                    cfg.stop_timeout_secs,
+                    cfg.health_timeout_secs,
+                    health_poll_ms,
+                )
+                let rollback_status = match rb_res {
+                    .Ok(msg) => {
+                        result.rollbacks += 1
+                        std.sys.Stdio.eprintln("bloodtower: watchdog delayed rollback [${norm_name}]: ${msg}")
+                        "rolled_back"
+                    }
+                    .Err(err) => {
+                        std.sys.Stdio.eprintln("bloodtower: watchdog delayed rollback failed [${norm_name}]: ${err}")
+                        "failed: ${err}"
+                    }
+                }
+                let inc = client.capture_incident(
+                    "delayed_rollback",
+                    "warning",
+                    cid,
+                    norm_name.clone(),
+                    image_ref,
+                    old_image_id,
+                    image_id,
+                    reason,
+                    rollback_status,
+                    now,
+                )
+                result.incidents.push(inc)
+                drop_soak_record_at(mut soaks, soak_idx)
+            }
+            bloodtower_core.recovery.WatchdogAction.CircuitOpenEscalate { failures_in_window, reason } => {
+                let old_digest = match soak_opt {
+                    .Some(sk) => sk.old_image_id.clone(),
+                    .None => image_id.clone(),
+                }
+                let new_digest = match soak_opt {
+                    .Some(sk) => sk.new_image_id.clone(),
+                    .None => image_id.clone(),
+                }
+                let inc = client.capture_incident(
+                    "circuit_open",
+                    "critical",
+                    cid,
+                    norm_name.clone(),
+                    image_ref,
+                    old_digest,
+                    new_digest,
+                    reason,
+                    "circuit_open",
+                    now,
+                )
+                std.sys.Stdio.eprintln(
+                    "bloodtower: watchdog circuit open [${norm_name}] after ${failures_in_window} failures: ${reason}",
+                )
+                result.incidents.push(inc)
+            }
+            bloodtower_core.recovery.WatchdogAction.CleanupSoakedImage { old_image_id } => {
+                match (try client.remove_image(old_image_id)) {
+                    .Ok(()) => {
+                        result.cleanups += 1
+                        std.sys.Stdio.eprintln(
+                            "bloodtower: watchdog removed soaked image ${bloodtower_core.short_id(old_image_id)}",
+                        )
+                    }
+                    .Err(err) => {
+                        std.sys.Stdio.eprintln(
+                            "bloodtower: watchdog image cleanup failed for ${bloodtower_core.short_id(old_image_id)}: ${err.describe()}",
+                        )
+                    }
+                }
+                drop_soak_record_at(mut soaks, soak_idx)
+            }
+        }
+    }
+
+    result.active_soaks = soaks.len()
+    result
+}
+
+/// Restart a container by ID and return a human-readable status message.
+pub fn restart_container_by_id(
+    client: bloodtower.docker_unix.DockerClient,
+    id: str,
+    timeout_secs: u64,
+) -> Result<str, str>
+needs { std.sys.Unix, std.sys.Net } {
+    match (try client.restart_container(id, timeout_secs)) {
+        .Ok(()) => .Ok("restarted container ${bloodtower_core.short_id(id)}"),
+        .Err(err) => .Err(err.describe()),
+    }
+}
+
+/// Roll back a container to `target_image_id` (stop/rename/create/start/verify/remove-old).
+pub fn rollback_container_to_image(
+    client: bloodtower.docker_unix.DockerClient,
+    id: str,
+    target_image_id: str,
+    timeout_secs: u64,
+    health_timeout_secs: u64,
+    health_poll_ms: u64,
+) -> Result<str, str>
+needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+    let insp_res = try client.inspect_container_raw(id)
+    let (raw, info) = match insp_res {
+        .Ok(pair) => pair,
+        .Err(err) => return .Err("inspect failed: ${err.describe()}"),
+    }
+    let old_id = if info.id.is_empty() { id.clone() } else { info.id.clone() }
+    let clean_name = if info.name.is_empty() {
+        bloodtower_core.short_id(old_id)
+    } else {
+        bloodtower_core.normalize_container_name(info.name)
+    }
+    let was_running = info.running
+    let payload_res = try bloodtower_core.docker_api.build_recreate_payload_with_overrides(
+        raw,
+        target_image_id,
+        .None,
+    )
+    let payload = match payload_res {
+        .Ok(p) => p,
+        .Err(err) => return .Err("failed building rollback payload: ${err}"),
+    }
+    let extra_nets: Vec<bloodtower_core.docker_api.ExtraNetworkAttachment> = try {
+        bloodtower_core.docker_api.extract_extra_networks(raw)?
+    } catch {
+        bloodtower_core.docker_api.DockerApiError.MalformedHttp { .. }
+        | bloodtower_core.docker_api.DockerApiError.MalformedJson { .. }
+        | bloodtower_core.docker_api.DockerApiError.MissingField { .. } => [],
+    }
+
+    let backup_name = "${clean_name}.bloodtower-old-${bloodtower_core.short_id(old_id)}"
+    match (try client.stop_container(old_id, timeout_secs, .None)) {
+        .Ok(()) => {}
+        .Err(err) => return .Err("stop old container failed: ${err.describe()}"),
+    }
+    match (try client.rename_container(old_id, backup_name)) {
+        .Ok(()) => {}
+        .Err(err) => {
+            best_effort_start_container(client, old_id, was_running, "rollback")
+            return .Err("rename old container failed: ${err.describe()}")
+        }
+    }
+
+    let create_res = try client.create_container(clean_name.clone(), payload)
+    let new_id = match create_res {
+        .Ok(nid) => nid,
+        .Err(err) => {
+            restore_backup_container(client, old_id, clean_name.clone(), was_running)
+            return .Err("create rolled-back container failed: ${err.describe()}")
+        }
+    }
+
+    let net_err = ""
+    for ni in 0..extra_nets.len() {
+        let en = extra_nets[ni]
+        if (try client.connect_network(en.network, new_id, en.endpoint_json)) is .Err(err) {
+            net_err = "connect network '${en.network}' failed: ${err.describe()}"
+            break
+        }
+    }
+    if !net_err.is_empty() {
+        best_effort_remove_container(client, new_id.clone(), "rollback")
+        restore_backup_container(client, old_id, clean_name.clone(), was_running)
+        return .Err(net_err)
+    }
+
+    match (try client.start_container(new_id.clone())) {
+        .Ok(()) => {}
+        .Err(err) => {
+            best_effort_remove_container(client, new_id.clone(), "rollback")
+            restore_backup_container(client, old_id, clean_name.clone(), was_running)
+            return .Err("start rolled-back container failed: ${err.describe()}")
+        }
+    }
+    match client.verify_container_healthy(new_id.clone(), health_timeout_secs, health_poll_ms) {
+        .Ok(()) => {}
+        .Err(reason) => {
+            best_effort_remove_container(client, new_id.clone(), "rollback")
+            restore_backup_container(client, old_id, clean_name.clone(), was_running)
+            return .Err("rolled-back container unhealthy: ${reason}")
+        }
+    }
+
+    best_effort_remove_container(client, old_id, "rollback")
+    .Ok("rolled back '${clean_name}' to ${target_image_id} (new container ${bloodtower_core.short_id(new_id)})")
+}
+
+/// Execute an update cycle scoped to one named container (Web UI single-container action).
+pub fn update_single_by_name(
+    cfg: bloodtower_core.config.TowerConfig,
+    client: bloodtower.docker_unix.DockerClient,
+    container_name: str,
+    dry_run: bool,
+    self_id_hint: str,
+    health_poll_ms: u64,
+) -> CycleResult
+needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+    let scoped = cfg.clone()
+    scoped.target_containers = [bloodtower_core.normalize_container_name(container_name)]
+    execute_cycle_full(
+        scoped,
+        client,
+        "single",
+        dry_run,
+        self_id_hint,
+        health_poll_ms,
+        cfg.soak_secs > 0,
+    )
 }

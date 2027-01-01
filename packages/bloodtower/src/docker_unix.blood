@@ -26,6 +26,13 @@ pub fn DockerClient.new(socket_path: str) -> DockerClient {
     DockerClient { socket_path: socket_path.clone() }
 }
 
+/// Raw HTTP response preserving body bytes (required for Docker's binary log streams).
+priv struct RawDockerResponse {
+    status: u16,
+    headers: Vec<(str, str)>,
+    body: Vec<u8>,
+}
+
 /// Perform one HTTP/1.1 request/response round-trip over the Docker Unix domain socket.
 pub fn DockerClient.request(
     client: DockerClient,
@@ -33,6 +40,24 @@ pub fn DockerClient.request(
     path: str,
     body: str,
 ) -> bloodtower_core.docker_api.HttpResponse
+needs { std.sys.Unix, std.sys.Net }
+fails { DockerClientError } {
+    let raw = client.request_raw(method, path, body)?
+    let body_text = std.text.from_utf8_lossy(raw.body.view_of())
+    bloodtower_core.docker_api.HttpResponse {
+        status: raw.status,
+        headers: raw.headers,
+        body: body_text,
+    }
+}
+
+/// Perform one HTTP/1.1 request/response round-trip and preserve the raw response body bytes.
+priv fn DockerClient.request_raw(
+    client: DockerClient,
+    method: str,
+    path: str,
+    body: str,
+) -> RawDockerResponse
 needs { std.sys.Unix, std.sys.Net }
 fails { DockerClientError } {
     let fd = try {
@@ -73,19 +98,7 @@ fails { DockerClientError } {
         raw_resp.push_bytes(chunk.view_of())
     }
 
-    try {
-        bloodtower_core.docker_api.parse_http_response(raw_resp.view_of())?
-    } catch {
-        bloodtower_core.docker_api.DockerApiError.MalformedHttp { msg } => {
-            fail DockerClientError.Protocol { msg }
-        }
-        bloodtower_core.docker_api.DockerApiError.MalformedJson { msg } => {
-            fail DockerClientError.Protocol { msg }
-        }
-        bloodtower_core.docker_api.DockerApiError.MissingField { field } => {
-            fail DockerClientError.Protocol { msg: "missing field '${field}'" }
-        }
-    }
+    parse_raw_http_response(raw_resp.view_of())?
 }
 
 /// Check connectivity to the Docker daemon via `GET /_ping`.
@@ -272,6 +285,125 @@ pub fn DockerClient.remove_image(
     ensure_ok_status(resp)?
 }
 
+/// Restart a container (`POST /containers/{id}/restart?t=...`).
+pub fn DockerClient.restart_container(
+    client: DockerClient,
+    id: str,
+    timeout_secs: u64,
+) needs { std.sys.Unix, std.sys.Net } fails { DockerClientError } {
+    let path = bloodtower_core.docker_api.restart_container_path(id, timeout_secs)
+    let resp = client.request("POST", path, "")?
+    ensure_ok_status(resp)?
+}
+
+/// Fetch recent container logs (`GET /containers/{id}/logs?...`) and decode the Docker log stream.
+pub fn DockerClient.fetch_container_logs(
+    client: DockerClient,
+    id: str,
+    tail: u64,
+) -> str
+needs { std.sys.Unix, std.sys.Net }
+fails { DockerClientError } {
+    let path = bloodtower_core.docker_api.container_logs_path(id, tail)
+    let resp = client.request_raw("GET", path, "")?
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        let err_body = std.text.from_utf8_lossy(resp.body.view_of())
+        let msg = extract_docker_error_message(err_body)
+        fail DockerClientError.Api { status: resp.status, msg }
+    }
+    bloodtower_core.docker_api.decode_docker_log_stream(resp.body.view_of())
+}
+
+/// Capture best-effort container diagnostics (inspect state + recent logs) for an escalation incident.
+pub fn DockerClient.capture_incident<
+    A: std.Show + ?Discard,
+    B: std.Show + ?Discard,
+    C: std.Show + ?Discard,
+    D: std.Show + ?Discard,
+    E: std.Show + ?Discard,
+>(
+    client: DockerClient,
+    event_type: A,
+    severity: str,
+    container_id: B,
+    container_name: str,
+    image: C,
+    old_digest: str,
+    new_digest: D,
+    reason: str,
+    rollback_status: E,
+    now_secs: i64,
+) -> bloodtower_core.recovery.EscalationIncident
+needs { std.sys.Unix, std.sys.Net } {
+    let event_type_s = std.text.show(event_type)
+    let container_id_s = std.text.show(container_id)
+    let image_s = std.text.show(image)
+    let new_digest_s = std.text.show(new_digest)
+    let rollback_status_s = std.text.show(rollback_status)
+
+    let resolved_id = ""
+    let resolved_name = container_name.clone()
+    let resolved_image = image_s
+    let exit_code: i64 = 0
+    let oom_killed = false
+    let health_status = ""
+    let health_log = ""
+    let compose_project = ""
+    let compose_service = ""
+
+    if !container_id_s.is_empty() {
+        let insp = try client.inspect_container_raw(container_id_s)
+        if insp is .Ok(pair) {
+            let (_, info) = pair
+            exit_code = info.exit_code
+            oom_killed = info.oom_killed
+            if info.health_status is .Some(hs) {
+                health_status = hs.clone()
+            }
+            health_log = info.health_log.clone()
+            compose_project = info.compose_project.clone()
+            compose_service = info.compose_service.clone()
+            if resolved_id.is_empty() {
+                resolved_id = info.id.clone()
+            }
+            if resolved_name.is_empty() {
+                resolved_name = bloodtower_core.normalize_container_name(info.name)
+            }
+            if resolved_image.is_empty() {
+                resolved_image = info.image_ref.clone()
+            }
+        }
+    }
+
+    let logs_tail = ""
+    if !container_id_s.is_empty() {
+        let logs_res = try client.fetch_container_logs(container_id_s, 80)
+        if logs_res is .Ok(raw_logs) {
+            logs_tail = clamp_log_tail(raw_logs, 8000)
+        }
+    }
+
+    bloodtower_core.recovery.EscalationIncident {
+        event_type: event_type_s,
+        severity: severity.clone(),
+        container: resolved_name,
+        container_id: if resolved_id.is_empty() { container_id_s } else { resolved_id },
+        image: resolved_image,
+        old_digest: old_digest.clone(),
+        new_digest: new_digest_s,
+        reason: reason.clone(),
+        exit_code,
+        oom_killed,
+        health_status,
+        health_log,
+        rollback_status: rollback_status_s,
+        compose_project,
+        compose_service,
+        logs_tail,
+        timestamp: now_secs,
+    }
+}
+
 /// Verify that a newly started container stays running and (if it defines a Docker HEALTHCHECK)
 /// becomes `healthy` within `timeout_secs`. Fails fast if container exits or reports `unhealthy`.
 pub fn DockerClient.verify_container_healthy(
@@ -311,6 +443,181 @@ needs { std.sys.Unix, std.sys.Net, std.sys.Clock } {
         }
         std.sys.Clock.sleep(std.time.millis(step_ms.to_i64()))
     }
+}
+
+priv fn parse_raw_http_response(raw: [u8]) -> RawDockerResponse fails { DockerClientError } {
+    let sep_opt = find_raw_crlf_crlf(raw)
+    let .Some(sep) = sep_opt else {
+        fail DockerClientError.Protocol { msg: "missing header terminator" }
+    }
+
+    let head_str = try {
+        std.text.from_utf8_slice(raw[0..sep])?
+    } catch {
+        _ => fail DockerClientError.Protocol { msg: "invalid UTF-8 in HTTP headers" },
+    }
+    let lines = head_str.split("\r\n")
+    if lines.is_empty() {
+        fail DockerClientError.Protocol { msg: "empty status line" }
+    }
+    let status = parse_raw_status_line(lines[0])?
+
+    let headers: Vec<(str, str)> = []
+    let is_chunked = false
+    let content_len: Option<u64> = .None
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if line.is_empty() { continue }
+        let colon_res = try line.find(":")
+        if colon_res is .Ok(pos) {
+            let k_v: view str = line[0..pos]
+            let v_v: view str = line[(pos + 1)..]
+            let k = k_v.to_owned().trim()
+            let v = v_v.to_owned().trim()
+            let k_lower = std.text.ascii_lower_str(k)
+            if k_lower == "transfer-encoding" {
+                let v_lower = std.text.ascii_lower_str(v)
+                if v_lower.contains("chunked") {
+                    is_chunked = true
+                }
+            } else if k_lower == "content-length" {
+                if try_parse_raw_u64(v) is .Some(n) {
+                    content_len = .Some(n)
+                }
+            }
+            headers.push((k, v))
+        }
+    }
+
+    let body_start = sep + 4
+    let body_raw = raw[body_start..]
+    let body_bytes: Vec<u8> = if is_chunked {
+        decode_raw_chunked_body(body_raw)?
+    } else if content_len is .Some(n) {
+        let take = if n < body_raw.len() { n } else { body_raw.len() }
+        body_raw[0..take].to_vec()
+    } else {
+        body_raw.to_vec()
+    }
+
+    RawDockerResponse {
+        status,
+        headers,
+        body: body_bytes,
+    }
+}
+
+priv fn parse_raw_status_line(line: str) -> u16 fails { DockerClientError } {
+    let parts = line.split(" ")
+    if parts.len() < 2 {
+        fail DockerClientError.Protocol { msg: "invalid HTTP status line" }
+    }
+    let code = try {
+        std.num.parse_u64(parts[1].trim())?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail DockerClientError.Protocol {
+            msg: "invalid HTTP status code '${parts[1]}'",
+        },
+    }
+    if code < 100 || code > 599 {
+        fail DockerClientError.Protocol { msg: "HTTP status out of range: ${code}" }
+    }
+    code.to_u16()
+}
+
+priv fn find_raw_crlf_crlf(raw: [u8]) -> Option<u64> {
+    if raw.len() < 4 { return .None }
+    let limit = raw.len() - 3
+    for i in 0..limit {
+        if raw[i] == '\r' && raw[i + 1] == '\n' && raw[i + 2] == '\r' && raw[i + 3] == '\n' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn decode_raw_chunked_body(raw: [u8]) -> Vec<u8> fails { DockerClientError } {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let pos: u64 = 0
+    while pos < raw.len() {
+        let crlf_opt = find_raw_crlf_from(raw, pos)
+        let .Some(line_end) = crlf_opt else {
+            break
+        }
+        let size_line = std.text.from_utf8_lossy(raw[pos..line_end])
+        let size_tok = if size_line.contains(";") {
+            size_line.split(";")[0].trim()
+        } else {
+            size_line.trim()
+        }
+        let .Some(chunk_len) = parse_raw_hex_u64(size_tok) else {
+            fail DockerClientError.Protocol { msg: "invalid chunk size '${size_tok}'" }
+        }
+        pos = line_end + 2
+        if chunk_len == 0 {
+            break
+        }
+        if pos + chunk_len > raw.len() {
+            let rem = raw.len() - pos
+            out.push_bytes(raw[pos..(pos + rem)])
+            break
+        }
+        out.push_bytes(raw[pos..(pos + chunk_len)])
+        pos += chunk_len
+        if pos + 2 <= raw.len() && raw[pos] == '\r' && raw[pos + 1] == '\n' {
+            pos += 2
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn find_raw_crlf_from(raw: [u8], start: u64) -> Option<u64> {
+    if raw.len() < 2 || start >= raw.len() - 1 { return .None }
+    let limit = raw.len() - 1
+    for i in start..limit {
+        if raw[i] == '\r' && raw[i + 1] == '\n' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn parse_raw_hex_u64(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    let acc: u64 = 0
+    let bytes = std.bytes.of_str(s)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        let digit: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a').to_u64() + 10
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A').to_u64() + 10
+        } else {
+            return .None
+        }
+        acc = acc * 16 + digit
+    }
+    .Some(acc)
+}
+
+priv fn try_parse_raw_u64(s: str) -> Option<u64> {
+    try {
+        .Some(std.num.parse_u64(s.trim())?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+}
+
+priv fn clamp_log_tail(raw: str, max_chars: u64) -> str {
+    if raw.len() <= max_chars {
+        return raw.clone()
+    }
+    let start = raw.len() - max_chars
+    let idx = raw.floor_char_boundary(start)
+    let tail: view str = raw[idx..]
+    tail.to_owned()
 }
 
 priv fn ensure_ok_status(resp: bloodtower_core.docker_api.HttpResponse) fails { DockerClientError } {
