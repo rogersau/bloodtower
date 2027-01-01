@@ -1,0 +1,338 @@
+namespace bloodtower.docker_unix
+
+/// Error returned by the Unix-socket Docker Engine API client.
+@derive(Eq, Show)
+pub enum DockerClientError {
+    Io { msg: str },
+    Protocol { msg: str },
+    Api { status: u16, msg: str },
+}
+
+pub fn DockerClientError.describe(err: DockerClientError) -> str {
+    match err {
+        DockerClientError.Io { msg } => "docker socket IO error: ${msg}",
+        DockerClientError.Protocol { msg } => "docker protocol error: ${msg}",
+        DockerClientError.Api { status, msg } => "docker API HTTP ${status}: ${msg}",
+    }
+}
+
+/// HTTP/1.1 client talking to the Docker Engine API over a Unix domain socket (`/var/run/docker.sock`).
+@derive(Eq, Show)
+pub struct DockerClient {
+    pub socket_path: str,
+}
+
+pub fn DockerClient.new(socket_path: str) -> DockerClient {
+    DockerClient { socket_path: socket_path.clone() }
+}
+
+/// Perform one HTTP/1.1 request/response round-trip over the Docker Unix domain socket.
+pub fn DockerClient.request(
+    client: DockerClient,
+    method: str,
+    path: str,
+    body: str,
+) -> bloodtower_core.docker_api.HttpResponse
+needs { std.sys.Unix, std.sys.Net }
+fails { DockerClientError } {
+    let fd = try {
+        std.sys.Unix.connect(client.socket_path)?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail DockerClientError.Io {
+            msg: "connect '${p}' failed (${kind})",
+        },
+    }
+    defer std.sys.Net.close_quiet(move fd)
+
+    let wire_req = bloodtower_core.docker_api.build_http_request(method, path, body)
+    try {
+        std.sys.Net.send(fd, wire_req)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail DockerClientError.Io {
+            msg: "send ${method} ${path} failed (${kind})",
+        },
+    }
+
+    let raw_resp = std.bytes.Bytes.with_capacity(4096)
+    let chunk = std.bytes.Bytes.with_capacity(8192)
+    loop {
+        chunk.clear()
+        let n = try {
+            std.sys.Net.recv_upto(fd, mut chunk, 8192)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if (kind is std.sys.IoKind.UnexpectedEof | std.sys.IoKind.BrokenPipe) && !raw_resp.is_empty() {
+                    break
+                }
+                fail DockerClientError.Io { msg: "recv ${method} ${path} failed (${kind})" }
+            }
+        }
+        if n == 0 {
+            break
+        }
+        raw_resp.push_bytes(chunk.view_of())
+    }
+
+    try {
+        bloodtower_core.docker_api.parse_http_response(raw_resp.view_of())?
+    } catch {
+        bloodtower_core.docker_api.DockerApiError.MalformedHttp { msg } => {
+            fail DockerClientError.Protocol { msg }
+        }
+        bloodtower_core.docker_api.DockerApiError.MalformedJson { msg } => {
+            fail DockerClientError.Protocol { msg }
+        }
+        bloodtower_core.docker_api.DockerApiError.MissingField { field } => {
+            fail DockerClientError.Protocol { msg: "missing field '${field}'" }
+        }
+    }
+}
+
+/// Check connectivity to the Docker daemon via `GET /_ping`.
+pub fn DockerClient.ping(client: DockerClient) -> bool
+needs { std.sys.Unix, std.sys.Net } {
+    let res = try client.request("GET", "/_ping", "")
+    match res {
+        .Ok(resp) => resp.status >= 200u16 && resp.status < 300u16,
+        .Err(_) => false,
+    }
+}
+
+/// List containers (`GET /containers/json?all=...`).
+pub fn DockerClient.list_containers(
+    client: DockerClient,
+    include_stopped: bool,
+    self_id_hint: str,
+) -> Vec<bloodtower_core.config.ContainerSummary>
+needs { std.sys.Unix, std.sys.Net }
+fails { DockerClientError } {
+    let path = bloodtower_core.docker_api.list_containers_path(include_stopped)
+    let resp = client.request("GET", path, "")?
+    ensure_ok_status(resp)?
+    try {
+        bloodtower_core.docker_api.parse_container_list(resp.body, self_id_hint)?
+    } catch {
+        err => fail DockerClientError.Protocol { msg: "${err}" },
+    }
+}
+
+/// Inspect a container and return both the raw JSON (for lossless recreation) and parsed metadata.
+pub fn DockerClient.inspect_container_raw(
+    client: DockerClient,
+    id: str,
+) -> (str, bloodtower_core.docker_api.ContainerInspectInfo)
+needs { std.sys.Unix, std.sys.Net }
+fails { DockerClientError } {
+    let path = bloodtower_core.docker_api.inspect_container_path(id)
+    let resp = client.request("GET", path, "")?
+    ensure_ok_status(resp)?
+    let info = try {
+        bloodtower_core.docker_api.parse_container_inspect(resp.body)?
+    } catch {
+        err => fail DockerClientError.Protocol { msg: "${err}" },
+    }
+    (resp.body, info)
+}
+
+/// Pull an image (`POST /images/create?fromImage=...&tag=...`).
+pub fn DockerClient.pull_image(
+    client: DockerClient,
+    image_ref: str,
+) needs { std.sys.Unix, std.sys.Net } fails { DockerClientError } {
+    let path = bloodtower_core.docker_api.pull_image_path(image_ref)
+    let resp = client.request("POST", path, "")?
+    ensure_ok_status(resp)?
+    // Docker pull streams NDJSON progress lines; check for an error object in the stream.
+    let lines = resp.body.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() || !line.starts_with("{") { continue }
+        let cur = std.json.Cursor.new(std.bytes.of_str(line))
+        let err_opt: Option<str> = try {
+            cur.opt_str("error")?
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        if err_opt is .Some(err_msg) {
+            if !err_msg.is_empty() {
+                fail DockerClientError.Api { status: 500u16, msg: err_msg }
+            }
+        }
+    }
+}
+
+/// Inspect an image (`GET /images/{ref}/json`) to retrieve its ID and repo digests.
+pub fn DockerClient.inspect_image(
+    client: DockerClient,
+    image_ref: str,
+) -> bloodtower_core.docker_api.ImageInspectInfo
+needs { std.sys.Unix, std.sys.Net }
+fails { DockerClientError } {
+    let path = bloodtower_core.docker_api.inspect_image_path(image_ref)
+    let resp = client.request("GET", path, "")?
+    ensure_ok_status(resp)?
+    try {
+        bloodtower_core.docker_api.parse_image_inspect(resp.body)?
+    } catch {
+        err => fail DockerClientError.Protocol { msg: "${err}" },
+    }
+}
+
+/// Stop a running container (`POST /containers/{id}/stop?t=...`). Treats 304 Not Modified as success.
+pub fn DockerClient.stop_container(
+    client: DockerClient,
+    id: str,
+    timeout_secs: u64,
+    signal: Option<str>,
+) needs { std.sys.Unix, std.sys.Net } fails { DockerClientError } {
+    let path = bloodtower_core.docker_api.stop_container_path(id, timeout_secs, signal)
+    let resp = client.request("POST", path, "")?
+    if resp.status == 304u16 {
+        return
+    }
+    ensure_ok_status(resp)?
+}
+
+/// Rename a container (`POST /containers/{id}/rename?name=...`).
+pub fn DockerClient.rename_container(
+    client: DockerClient,
+    id: str,
+    new_name: str,
+) needs { std.sys.Unix, std.sys.Net } fails { DockerClientError } {
+    let path = bloodtower_core.docker_api.rename_container_path(id, new_name)
+    let resp = client.request("POST", path, "")?
+    ensure_ok_status(resp)?
+}
+
+/// Create a new container (`POST /containers/create?name=...`) and return its ID.
+pub fn DockerClient.create_container(
+    client: DockerClient,
+    name: str,
+    payload_json: str,
+) -> str
+needs { std.sys.Unix, std.sys.Net }
+fails { DockerClientError } {
+    let path = bloodtower_core.docker_api.create_container_path(name)
+    let resp = client.request("POST", path, payload_json)?
+    ensure_ok_status(resp)?
+    try {
+        bloodtower_core.docker_api.parse_create_container_id(resp.body)?
+    } catch {
+        err => fail DockerClientError.Protocol { msg: "${err}" },
+    }
+}
+
+/// Attach a container to a secondary network (`POST /networks/{net}/connect`).
+pub fn DockerClient.connect_network(
+    client: DockerClient,
+    network: str,
+    container_id: str,
+    endpoint_json: str,
+) needs { std.sys.Unix, std.sys.Net } fails { DockerClientError } {
+    let path = bloodtower_core.docker_api.connect_network_path(network)
+    let payload = bloodtower_core.docker_api.build_network_connect_payload(container_id, endpoint_json)
+    let resp = client.request("POST", path, payload)?
+    ensure_ok_status(resp)?
+}
+
+/// Start a container (`POST /containers/{id}/start`). Treats 304 Not Modified as success.
+pub fn DockerClient.start_container(
+    client: DockerClient,
+    id: str,
+) needs { std.sys.Unix, std.sys.Net } fails { DockerClientError } {
+    let path = bloodtower_core.docker_api.start_container_path(id)
+    let resp = client.request("POST", path, "")?
+    if resp.status == 304u16 {
+        return
+    }
+    ensure_ok_status(resp)?
+}
+
+/// Remove a container (`DELETE /containers/{id}?force=...`). Treats 404 as already removed.
+pub fn DockerClient.remove_container(
+    client: DockerClient,
+    id: str,
+    force: bool,
+) needs { std.sys.Unix, std.sys.Net } fails { DockerClientError } {
+    let path = bloodtower_core.docker_api.remove_container_path(id, force)
+    let resp = client.request("DELETE", path, "")?
+    if resp.status == 404u16 {
+        return
+    }
+    ensure_ok_status(resp)?
+}
+
+/// Delete an old image (`DELETE /images/{id}`).
+pub fn DockerClient.remove_image(
+    client: DockerClient,
+    image_id: str,
+) needs { std.sys.Unix, std.sys.Net } fails { DockerClientError } {
+    let path = bloodtower_core.docker_api.remove_image_path(image_id)
+    let resp = client.request("DELETE", path, "")?
+    ensure_ok_status(resp)?
+}
+
+/// Verify that a newly started container stays running and (if it defines a Docker HEALTHCHECK)
+/// becomes `healthy` within `timeout_secs`. Fails fast if container exits or reports `unhealthy`.
+pub fn DockerClient.verify_container_healthy(
+    client: DockerClient,
+    id: str,
+    timeout_secs: u64,
+    poll_interval_ms: u64,
+) -> Result<(), str>
+needs { std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    let deadline_ns = std.sys.Clock.now() + timeout_secs * 1_000_000_000
+    let step_ms = if poll_interval_ms == 0 { 250 } else { poll_interval_ms }
+    loop {
+        let insp_res = try client.inspect_container_raw(id)
+        match insp_res {
+            .Err(err) => return .Err("inspect failed during health check: ${err.describe()}"),
+            .Ok((_, info)) => {
+                if !info.running {
+                    return .Err("container exited with status '${info.state_status}'")
+                }
+                match info.health_status {
+                    .None => return .Ok(()),
+                    .Some(hs) => {
+                        let lower = std.text.ascii_lower_str(hs)
+                        if lower == "healthy" || lower == "none" {
+                            return .Ok(())
+                        }
+                        if lower == "unhealthy" {
+                            return .Err("container healthcheck reported unhealthy")
+                        }
+                        // Still "starting": wait until timeout.
+                    }
+                }
+            }
+        }
+        if std.sys.Clock.now() >= deadline_ns {
+            return .Err("timed out after ${timeout_secs}s waiting for container healthcheck")
+        }
+        std.sys.Clock.sleep(std.time.millis(step_ms.to_i64()))
+    }
+}
+
+priv fn ensure_ok_status(resp: bloodtower_core.docker_api.HttpResponse) fails { DockerClientError } {
+    if resp.status >= 200u16 && resp.status < 300u16 {
+        return
+    }
+    let msg = extract_docker_error_message(resp.body)
+    fail DockerClientError.Api { status: resp.status, msg }
+}
+
+priv fn extract_docker_error_message(body: str) -> str {
+    let trimmed = body.trim()
+    if trimmed.starts_with("{") {
+        let cur = std.json.Cursor.new(std.bytes.of_str(trimmed))
+        let msg_opt: Option<str> = try {
+            cur.opt_str("message")?
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        if msg_opt is .Some(m) {
+            if !m.is_empty() { return m }
+        }
+    }
+    if trimmed.is_empty() { "empty error response" } else { trimmed }
+}

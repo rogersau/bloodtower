@@ -1,0 +1,323 @@
+namespace bloodtower.daemon
+
+priv fn stop_requested(stop: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    std.sync.Shared.with(stop) { a => a.load(std.sync.Ordering.Relaxed) }
+}
+
+/// Resolve the timezone offset in seconds for `utc_secs` using the OS timezone (`TZ` env via `Clock.zone_offset`),
+/// falling back to pure fixed offset parsing (`parse_tz_offset_secs`) if unavailable.
+pub fn resolve_tz_offset_secs(tz: str, utc_secs: i64) -> i64 needs { std.sys.Clock } {
+    let ts = std.time.Timestamp { ns: utc_secs * 1_000_000_000 }
+    let sys_off: Option<i64> = try {
+        .Some(std.sys.Clock.zone_offset(ts)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if sys_off is .Some(off) {
+        return off
+    }
+    bloodtower_core.cron.parse_tz_offset_secs(tz) ?? 0
+}
+
+/// Compute the next scheduled Unix epoch timestamp (seconds) after `now_secs`.
+pub fn compute_next_run_epoch(
+    cfg: bloodtower_core.config.TowerConfig,
+    now_secs: i64,
+) -> Option<i64> needs { std.sys.Clock } {
+    if cfg.schedule is .Some(expr_str) {
+        let parsed = try bloodtower_core.cron.parse_cron(expr_str)
+        if parsed is .Ok(expr) {
+            return expr.next_fire_with_offset(now_secs) { utc_s =>
+                resolve_tz_offset_secs(cfg.tz, utc_s)
+            }
+        }
+    }
+    .Some(now_secs + cfg.poll_interval_secs.to_i64())
+}
+
+/// Execute a single `--run-once` cycle, persist history, send optional webhook, and return exit code.
+pub fn run_once(cfg: bloodtower_core.config.TowerConfig) -> u8
+needs { std.sys.Host, http.Client } {
+    let client = bloodtower.docker_unix.DockerClient.new(cfg.socket_path)
+    let self_hint = bloodtower.runner.detect_self_container_hint()
+    std.sys.Stdio.eprintln("bloodtower: running single check (socket=${cfg.socket_path}, dry_run=${cfg.monitor_only}, label_enable=${cfg.label_enable}, cleanup=${cfg.cleanup})")
+    let res = bloodtower.runner.execute_cycle(cfg, client, "run-once", false, self_hint, 500)
+    persist_and_notify(cfg, res)
+    if res.run.failed > 0 || !res.run.error.is_empty() {
+        1u8
+    } else {
+        0u8
+    }
+}
+
+/// Run the full BloodTower daemon: built-in Web UI/API on `cfg.bind_addr:cfg.port` +
+/// scheduled cron/interval watcher + manual `/api/run` trigger + graceful shutdown.
+pub fn run_daemon(
+    cfg: bloodtower_core.config.TowerConfig,
+    move sig_watcher: Option<std.sys.SignalWatcher>,
+) -> u8
+needs { std.sys.Host, std.tasks.Tasks, http.Client } {
+    defer close_signal_watcher_opt(move sig_watcher)
+
+    // Validate cron schedule early if configured.
+    if cfg.schedule is .Some(sched_raw) {
+        if (try bloodtower_core.cron.parse_cron(sched_raw)) is .Err(err) {
+            std.sys.Stdio.eprintln("bloodtower: invalid schedule '${sched_raw}': ${err}")
+            return 1u8
+        }
+    }
+
+    // Bind HTTP server listener first so port conflicts fail fast.
+    let bind_ip = parse_ipv4_or_any(cfg.bind_addr)
+    let listen_addr = std.sys.SocketAddr.v4(bind_ip, cfg.port)
+    let listener = match (try std.sys.Net.listen(listen_addr, std.sys.ListenOptions {})) {
+        .Ok(fd) => move fd,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("bloodtower: failed to listen on ${cfg.bind_addr}:${cfg.port}: ${err}")
+            return 1u8
+        }
+    }
+    defer std.sys.Net.close_quiet(move listener)
+
+    let now0 = bloodtower.runner.now_unix_secs()
+    let sched_disp = match cfg.schedule {
+        .Some(s) => s.clone(),
+        .None => "every ${cfg.poll_interval_secs}s",
+    }
+    let self_hint = bloodtower.runner.detect_self_container_hint()
+    let client = bloodtower.docker_unix.DockerClient.new(cfg.socket_path)
+    let docker_ok = client.ping()
+    let next_run = compute_next_run_epoch(cfg, now0)
+
+    let init_st = bloodtower.runner.TowerRuntimeState {
+        started_at: now0,
+        docker_connected: docker_ok,
+        running_cycle: false,
+        schedule_display: sched_disp.clone(),
+        tz: cfg.tz.clone(),
+        dry_run_default: cfg.monitor_only,
+        label_enable: cfg.label_enable,
+        cleanup: cfg.cleanup,
+        next_run_epoch: next_run,
+    }
+    let shared_state = std.sync.Shared.new_mutex(move init_st)
+    defer std.sync.Shared.release_mutex(move shared_state)
+
+    let stop = std.sync.Shared.new_atomic(false)
+    defer std.sync.Shared.release_atomic(move stop)
+
+    let run_ch: std.sync.Channel<bloodtower.web.RunTrigger> = std.sync.Channel.new(2)
+    defer std.sync.Channel.release(move run_ch)
+
+    // Initial non-mutating container inventory scan for the dashboard.
+    refresh_inventory(cfg, client, self_hint, shared_state)
+
+    std.sys.Stdio.eprintln("bloodtower v${bloodtower_core.VERSION} listening on http://${cfg.bind_addr}:${cfg.port} (socket=${cfg.socket_path}, schedule=${sched_disp}, tz=${cfg.tz}, dry_run=${cfg.monitor_only}, label_enable=${cfg.label_enable}, cleanup=${cfg.cleanup})")
+
+    scope {
+        // Background task: Built-in Web UI & JSON API (`http.App`, shareable services only).
+        let web_task = fork {
+            let s = shared_state.share()
+            defer std.sync.Shared.release_mutex(move s)
+            let st = stop.share()
+            defer std.sync.Shared.release_atomic(move st)
+            let sink = run_ch.sink()
+            defer std.sync.Sink.release(move sink)
+            let db_for_web = cfg.db_path.clone()
+            let opts = http.ServeOptions {
+                addr: http.ANY_ADDR,
+                tick_ms: .Some(500),
+                drain_ms: 1500,
+            }
+            provide { bloodtower.web.TowerApp(s, db_for_web, sink) } {
+                try {
+                    http.serve_on(listener, opts) { _ms =>
+                        if stop_requested(st) { http.TickAction.Stop } else { http.TickAction.Continue }
+                    }?
+                } catch {
+                    std.sys.IoError { .. } => std.sys.Stdio.eprintln("bloodtower: web server IO error"),
+                    _ => std.sys.Stdio.eprintln("bloodtower: web server stopped"),
+                }
+            }
+        }
+
+        // Main thread: Signal polling + Cron scheduler + Docker Unix socket update execution.
+        let next_fire = next_run
+        while !stop_requested(stop) {
+            if sig_watcher is .Some(w) {
+                let sig_opt: Option<std.sys.Signal> = try {
+                    std.sys.Signals.wait(w, .Some(250_000_000))?
+                } catch {
+                    std.sys.IoError { .. } => .None,
+                }
+                if sig_opt.is_some() {
+                    std.sys.Stdio.eprintln("bloodtower: shutdown signal received")
+                    std.sync.Shared.with(stop) { a => a.store(true, std.sync.Ordering.Relaxed) }
+                    break
+                }
+            } else {
+                std.sys.Clock.sleep(std.time.millis(250))
+            }
+
+            let trigger_opt: Option<(str, bool)> = match run_ch.try_recv() {
+                .Ok(req) => .Some(("manual", req.dry_run)),
+                .Err(_) => {
+                    let now = bloodtower.runner.now_unix_secs()
+                    match next_fire {
+                        .Some(nf) => if now >= nf { .Some(("schedule", cfg.monitor_only)) } else { .None },
+                        .None => .None,
+                    }
+                }
+            }
+
+            if trigger_opt is .Some((trig_kind, want_dry)) {
+                std.sync.Shared.with_mutex(shared_state) { state =>
+                    state.running_cycle = true
+                }
+                let res = bloodtower.runner.execute_cycle(
+                    cfg,
+                    client,
+                    trig_kind,
+                    want_dry,
+                    self_hint,
+                    500,
+                )
+                persist_and_notify(cfg, res)
+                let now_after = bloodtower.runner.now_unix_secs()
+                if trig_kind == "schedule" {
+                    next_fire = compute_next_run_epoch(cfg, now_after)
+                }
+                let ok_now = client.ping()
+                std.sync.Shared.with_mutex(shared_state) { state =>
+                    state.running_cycle = false
+                    state.docker_connected = ok_now
+                    state.last_run = .Some(res.run.clone())
+                    state.managed = res.managed.clone()
+                    state.last_error = res.run.error.clone()
+                    state.next_run_epoch = next_fire
+                }
+            }
+        }
+
+        web_task.join_ok()
+    }
+
+    0u8
+}
+
+priv fn close_signal_watcher_opt(move w_opt: Option<std.sys.SignalWatcher>) needs { std.sys.Signals, std.sys.Stdio } {
+    if move w_opt is .Some(w) {
+        try {
+            std.sys.Signals.close(move w)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("bloodtower: close signal watcher error (${kind})")
+            }
+        }
+    }
+}
+
+priv fn refresh_inventory(
+    cfg: bloodtower_core.config.TowerConfig,
+    client: bloodtower.docker_unix.DockerClient,
+    self_hint: str,
+    shared_state: std.sync.Shared<std.sync.Mutex<bloodtower.runner.TowerRuntimeState>>,
+) needs { std.sys.Unix, std.sys.Net } {
+    let ok = client.ping()
+    let list_res = try client.list_containers(cfg.include_stopped, self_hint)
+    match list_res {
+        .Ok(cs) => {
+            let ordered = bloodtower_core.config.order_containers(cs)
+            let views: Vec<bloodtower.runner.ManagedContainerView> = []
+            for i in 0..ordered.len() {
+                let c = ordered[i]
+                let pol = bloodtower_core.config.evaluate_container(cfg, c)
+                let pol_label = match pol.decision {
+                    bloodtower_core.config.FilterDecision.Update => "update",
+                    bloodtower_core.config.FilterDecision.MonitorOnly => "monitor-only",
+                    bloodtower_core.config.FilterDecision.Skip { reason } => "skip: ${reason}",
+                }
+                views.push(bloodtower.runner.ManagedContainerView {
+                    id: bloodtower_core.short_id(c.id),
+                    name: bloodtower_core.normalize_container_name(c.name),
+                    image: c.image.clone(),
+                    state: c.state.clone(),
+                    policy: pol_label,
+                    is_self: c.is_self,
+                })
+            }
+            std.sync.Shared.with_mutex(shared_state) { st =>
+                st.docker_connected = ok
+                st.managed = views
+            }
+        }
+        .Err(err) => {
+            std.sync.Shared.with_mutex(shared_state) { st =>
+                st.docker_connected = ok
+                st.last_error = err.describe()
+            }
+        }
+    }
+}
+
+priv fn persist_and_notify(
+    cfg: bloodtower_core.config.TowerConfig,
+    res: bloodtower.runner.CycleResult,
+) needs { std.sys.Fs, std.sys.Stdio, http.Client } {
+    if !cfg.db_path.is_empty() {
+        match (try bloodtower.history.HistoryStore.open(cfg.db_path)) {
+            .Ok(store) => {
+                defer bloodtower.history.HistoryStore.close(move store)
+                match (try store.insert_run(res.run)) {
+                    .Ok(run_id) => {
+                        for i in 0..res.events.len() {
+                            let ev = bloodtower.history.ContainerEventRecord {
+                                run_id,
+                                ..res.events[i].clone()
+                            }
+                            if (try store.insert_event(ev)) is .Err(err) {
+                                std.sys.Stdio.eprintln("bloodtower: history event write failed: ${err}")
+                            }
+                        }
+                    }
+                    .Err(err) => std.sys.Stdio.eprintln("bloodtower: history write failed: ${err}"),
+                }
+            }
+            .Err(err) => std.sys.Stdio.eprintln("bloodtower: history open '${cfg.db_path}' failed: ${err}"),
+        }
+    }
+
+    if cfg.webhook_url is .Some(url) {
+        let should_notify = res.run.updated > 0 || res.run.rolled_back > 0 || res.run.failed > 0 || res.run.dry_run_updates > 0
+        if should_notify {
+            if bloodtower.notify.send_webhook(url, res.run, res.events, 10000) is .Err(e) {
+                std.sys.Stdio.eprintln("bloodtower: webhook failed: ${e}")
+            }
+        }
+    }
+}
+
+priv fn parse_ipv4_or_any(s: str) -> std.sys.Ipv4Addr {
+    let parts = s.trim().split(".")
+    if parts.len() == 4 {
+        let a = try_parse_u8(parts[0])
+        let b = try_parse_u8(parts[1])
+        let c = try_parse_u8(parts[2])
+        let d = try_parse_u8(parts[3])
+        if a is .Some(o0) && b is .Some(o1) && c is .Some(o2) && d is .Some(o3) {
+            return std.sys.Ipv4Addr.from_octets([o0, o1, o2, o3])
+        }
+    }
+    std.sys.Ipv4Addr.from_octets([0u8, 0u8, 0u8, 0u8])
+}
+
+priv fn try_parse_u8(s: str) -> Option<u8> {
+    let n: Option<u64> = try {
+        .Some(std.num.parse_u64(s)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+    let .Some(v) = n else { return .None }
+    if v > 255 { return .None }
+    .Some(v.to_u8())
+}

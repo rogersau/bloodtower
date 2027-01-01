@@ -1,0 +1,830 @@
+namespace bloodtower_core.docker_api
+
+/// Error parsing Docker Engine HTTP responses or JSON payloads.
+@derive(Eq, Show)
+pub enum DockerApiError {
+    MalformedHttp { msg: str },
+    MalformedJson { msg: str },
+    MissingField { field: str },
+}
+
+/// Parsed HTTP/1.1 response from the Docker Engine Unix socket.
+@derive(Eq, Show)
+pub struct HttpResponse {
+    pub status: u16,
+    pub headers: Vec<(str, str)>,
+    pub body: str,
+}
+
+/// Parsed OCI / Docker image reference (`fromImage` + `tag`).
+@derive(Eq, Show)
+pub struct ImageRef {
+    pub from_image: str,
+    pub tag: str,
+    pub digest: Option<str> = .None,
+}
+
+/// Inspected Docker container metadata needed for update planning, recreation, and health checks.
+@derive(Eq, Show)
+pub struct ContainerInspectInfo {
+    pub id: str,
+    pub name: str,
+    pub image_ref: str,
+    pub image_id: str,
+    pub state_status: str,
+    pub running: bool,
+    pub health_status: Option<str> = .None,
+    pub network_mode: str = "",
+    pub labels: Map<str, str> = Map.new(),
+}
+
+/// Inspected Docker image digest metadata.
+@derive(Eq, Show)
+pub struct ImageInspectInfo {
+    pub id: str,
+    pub repo_digests: Vec<str> = [],
+    pub repo_tags: Vec<str> = [],
+}
+
+/// Secondary network attachment to reconnect after `POST /containers/create`.
+@derive(Eq, Show)
+pub struct ExtraNetworkAttachment {
+    pub network: str,
+    pub endpoint_json: str,
+}
+
+// ---------------------------------------------------------------------------
+// HTTP/1.1 framing over Unix domain socket
+// ---------------------------------------------------------------------------
+
+/// Build a raw HTTP/1.1 request for the Docker Engine socket (`Connection: close`).
+pub fn build_http_request(method: str, path: str, body: str) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(160 + path.len() + body.len())
+    buf.push_str(method)
+    buf.push_str(" ")
+    buf.push_str(path)
+    buf.push_str(" HTTP/1.1\r\n")
+    buf.push_str("Host: localhost\r\n")
+    buf.push_str("User-Agent: BloodTower/")
+    buf.push_str(bloodtower_core.VERSION)
+    buf.push_str("\r\n")
+    buf.push_str("Accept: application/json\r\n")
+    if !body.is_empty() {
+        buf.push_str("Content-Type: application/json\r\n")
+        buf.push_str("Content-Length: ")
+        buf.push_u64(body.len())
+        buf.push_str("\r\n")
+    } else if method == "POST" || method == "PUT" {
+        buf.push_str("Content-Length: 0\r\n")
+    }
+    buf.push_str("Connection: close\r\n\r\n")
+    if !body.is_empty() {
+        buf.push_str(body)
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Parse a complete HTTP/1.1 response (supports `Content-Length`, `Transfer-Encoding: chunked`, and close-delimited bodies).
+pub fn parse_http_response(raw: [u8]) -> HttpResponse fails { DockerApiError } {
+    let sep_opt = find_crlf_crlf(raw)
+    let .Some(sep) = sep_opt else {
+        fail DockerApiError.MalformedHttp { msg: "missing header terminator" }
+    }
+
+    let head_str = try {
+        std.text.from_utf8_slice(raw[0..sep])?
+    } catch {
+        _ => fail DockerApiError.MalformedHttp { msg: "invalid UTF-8 in HTTP headers" },
+    }
+    let lines = head_str.split("\r\n")
+    if lines.is_empty() {
+        fail DockerApiError.MalformedHttp { msg: "empty status line" }
+    }
+    let status = parse_status_line(lines[0])?
+
+    let headers: Vec<(str, str)> = []
+    let is_chunked = false
+    let content_len: Option<u64> = .None
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if line.is_empty() { continue }
+        let colon_res = try line.find(":")
+        if colon_res is .Ok(pos) {
+            let k_v: view str = line[0..pos]
+            let v_v: view str = line[(pos + 1)..]
+            let k = k_v.to_owned().trim()
+            let v = v_v.to_owned().trim()
+            let k_lower = std.text.ascii_lower_str(k)
+            if k_lower == "transfer-encoding" {
+                let v_lower = std.text.ascii_lower_str(v)
+                if v_lower.contains("chunked") {
+                    is_chunked = true
+                }
+            } else if k_lower == "content-length" {
+                if try_parse_u64(v) is .Some(n) {
+                    content_len = .Some(n)
+                }
+            }
+            headers.push((k, v))
+        }
+    }
+
+    let body_start = sep + 4
+    let body_raw = raw[body_start..]
+    let body_bytes: Vec<u8> = if is_chunked {
+        decode_chunked_body(body_raw)?
+    } else if content_len is .Some(n) {
+        let take = if n < body_raw.len() { n } else { body_raw.len() }
+        body_raw[0..take].to_vec()
+    } else {
+        body_raw.to_vec()
+    }
+
+    let body_str = std.text.from_utf8_lossy(body_bytes)
+    HttpResponse {
+        status,
+        headers,
+        body: body_str,
+    }
+}
+
+/// Percent-encode a query parameter value or path segment for Docker Engine API URLs.
+pub fn url_encode(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 16)
+    let raw = std.bytes.of_str(s)
+    for i in 0..raw.len() {
+        let b = raw[i]
+        let unreserved = (b >= 'A' && b <= 'Z')
+            || (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '-' || b == '_' || b == '.' || b == '~'
+        if unreserved {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_upper(b >> 4u8))
+            out.push_byte(hex_upper(b & 0x0fu8))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+// ---------------------------------------------------------------------------
+// Docker Engine API paths & image reference helpers
+// ---------------------------------------------------------------------------
+
+pub fn list_containers_path(include_stopped: bool) -> str {
+    if include_stopped { "/containers/json?all=1" } else { "/containers/json?all=0" }
+}
+
+pub fn inspect_container_path(id: str) -> str {
+    "/containers/${url_encode(id)}/json"
+}
+
+pub fn pull_image_path(image_ref: str) -> str {
+    let parsed = parse_image_ref(image_ref)
+    if parsed.digest is .Some(dig) {
+        return "/images/create?fromImage=${url_encode(parsed.from_image)}&tag=${url_encode(dig)}"
+    }
+    "/images/create?fromImage=${url_encode(parsed.from_image)}&tag=${url_encode(parsed.tag)}"
+}
+
+pub fn inspect_image_path(image_ref: str) -> str {
+    let parsed = parse_image_ref(image_ref)
+    let full = if parsed.digest is .Some(dig) {
+        "${parsed.from_image}@${dig}"
+    } else {
+        "${parsed.from_image}:${parsed.tag}"
+    }
+    "/images/${url_encode(full)}/json"
+}
+
+pub fn stop_container_path(id: str, timeout_secs: u64, signal: Option<str>) -> str {
+    let base = "/containers/${url_encode(id)}/stop?t=${timeout_secs}"
+    if signal is .Some(sig) {
+        if !sig.is_empty() {
+            return "${base}&signal=${url_encode(sig)}"
+        }
+    }
+    base
+}
+
+pub fn rename_container_path(id: str, new_name: str) -> str {
+    let clean = bloodtower_core.normalize_container_name(new_name)
+    "/containers/${url_encode(id)}/rename?name=${url_encode(clean)}"
+}
+
+pub fn create_container_path(name: str) -> str {
+    let clean = bloodtower_core.normalize_container_name(name)
+    "/containers/create?name=${url_encode(clean)}"
+}
+
+pub fn start_container_path(id: str) -> str {
+    "/containers/${url_encode(id)}/start"
+}
+
+pub fn remove_container_path(id: str, force: bool) -> str {
+    let f = if force { "1" } else { "0" }
+    "/containers/${url_encode(id)}?force=${f}"
+}
+
+pub fn remove_image_path(image_id: str) -> str {
+    "/images/${url_encode(image_id)}"
+}
+
+pub fn connect_network_path(network: str) -> str {
+    "/networks/${url_encode(network)}/connect"
+}
+
+/// Parse an image reference like `lscr.io/linuxserver/duckdns`, `ghcr.io/org/app:stable`,
+/// `localhost:5000/myimg:v2`, or `nginx@sha256:abc...`.
+pub fn parse_image_ref(raw: str) -> ImageRef {
+    let s = raw.trim()
+    if s.contains("@") {
+        let parts = s.split("@")
+        if parts.len() >= 2 {
+            return ImageRef {
+                from_image: parts[0].clone(),
+                tag: "",
+                digest: .Some(parts[1].clone()),
+            }
+        }
+    }
+    // Find last ':' after last '/' so registry port (`localhost:5000/repo`) is not split as a tag.
+    let raw_bytes = std.bytes.of_str(s)
+    let last_slash: Option<u64> = .None
+    let last_colon: Option<u64> = .None
+    for i in 0..raw_bytes.len() {
+        if raw_bytes[i] == '/' { last_slash = .Some(i) }
+        if raw_bytes[i] == ':' { last_colon = .Some(i) }
+    }
+    let has_tag = match (last_colon, last_slash) {
+        (.Some(c), .Some(sl)) => c > sl,
+        (.Some(_), .None) => true,
+        _ => false,
+    }
+    if has_tag {
+        if last_colon is .Some(c) {
+            let from_image = {
+                let repo_v: view str = s[0..c]
+                repo_v.to_owned()
+            }
+            let tag = {
+                let tag_v: view str = s[(c + 1)..]
+                tag_v.to_owned()
+            }
+            return ImageRef {
+                from_image,
+                tag: if tag.is_empty() { "latest" } else { tag },
+                digest: .None,
+            }
+        }
+    }
+    ImageRef {
+        from_image: s,
+        tag: "latest",
+        digest: .None,
+    }
+}
+
+/// Determine whether a newly pulled image represents a newer image than the running container's image.
+pub fn image_needs_update(
+    current_image_id: str,
+    pulled_image_id: str,
+    current_digests: [str],
+    pulled_digests: [str],
+) -> bool {
+    let cur = current_image_id.trim()
+    let neu = pulled_image_id.trim()
+    if neu.is_empty() {
+        return false
+    }
+    if cur != neu {
+        return true
+    }
+    // Same image ID implies identical layers/config; double-check repo digests only if IDs were empty.
+    if cur.is_empty() && !pulled_digests.is_empty() {
+        for i in 0..pulled_digests.len() {
+            if !slice_contains_str(current_digests, pulled_digests[i]) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// JSON Decoders for Docker Engine API responses
+// ---------------------------------------------------------------------------
+
+/// Parse `GET /containers/json` into `Vec<ContainerSummary>`.
+pub fn parse_container_list(
+    json_str: str,
+    self_id_hint: str,
+) -> Vec<bloodtower_core.config.ContainerSummary> fails { DockerApiError } {
+    let bytes = std.bytes.of_str(json_str)
+    let cur = std.json.Cursor.new(bytes)
+    let out: Vec<bloodtower_core.config.ContainerSummary> = []
+    try {
+        while cur.next_elem()? is .Some(elem) {
+            let id = elem.str_or("Id", "")?
+            let image = elem.str_or("Image", "")?
+            let image_id = elem.str_or("ImageID", "")?
+            let state = elem.str_or("State", "")?
+            let name = ""
+            if elem.opt_field("Names")? is .Some(names_c) {
+                let nc = names_c
+                if nc.next_elem()? is .Some(first_name) {
+                    name = bloodtower_core.normalize_container_name(first_name.as_str()?)
+                }
+            }
+            let labels = parse_string_map(elem.opt_field("Labels")?)?
+            let network_mode = ""
+            if elem.opt_field("HostConfig")? is .Some(hc) {
+                network_mode = hc.str_or("NetworkMode", "")?
+            }
+            let is_self = is_matching_self_id(id, self_id_hint)
+            out.push(bloodtower_core.config.ContainerSummary {
+                id,
+                name,
+                image,
+                image_id,
+                state,
+                labels,
+                network_mode,
+                is_self,
+            })
+        }
+    } catch {
+        err => fail DockerApiError.MalformedJson { msg: err.format() },
+    }
+    out
+}
+
+/// Parse `GET /containers/{id}/json` into `ContainerInspectInfo`.
+pub fn parse_container_inspect(json_str: str) -> ContainerInspectInfo fails { DockerApiError } {
+    let bytes = std.bytes.of_str(json_str)
+    let cur = std.json.Cursor.new(bytes)
+    let info = try {
+        let id = cur.str_or("Id", "")?
+        let name = bloodtower_core.normalize_container_name(cur.str_or("Name", "")?)
+        let image_id = cur.str_or("Image", "")?
+        let image_ref = ""
+        let labels: Map<str, str> = Map.new()
+        if cur.opt_field("Config")? is .Some(cfg) {
+            image_ref = cfg.str_or("Image", "")?
+            labels = parse_string_map(cfg.opt_field("Labels")?)?
+        }
+        let state_status = ""
+        let running = false
+        let health_status: Option<str> = .None
+        if cur.opt_field("State")? is .Some(st) {
+            state_status = st.str_or("Status", "")?
+            running = st.bool_or("Running", false)?
+            if st.opt_field("Health")? is .Some(h) {
+                let hs = h.str_or("Status", "")?
+                if !hs.is_empty() {
+                    health_status = .Some(hs)
+                }
+            }
+        }
+        let network_mode = ""
+        if cur.opt_field("HostConfig")? is .Some(hc) {
+            network_mode = hc.str_or("NetworkMode", "")?
+        }
+        ContainerInspectInfo {
+            id,
+            name,
+            image_ref,
+            image_id,
+            state_status,
+            running,
+            health_status,
+            network_mode,
+            labels,
+        }
+    } catch {
+        err => fail DockerApiError.MalformedJson { msg: err.format() },
+    }
+    if info.id.is_empty() {
+        fail DockerApiError.MissingField { field: "Id" }
+    }
+    info
+}
+
+/// Parse `GET /images/{ref}/json` into `ImageInspectInfo`.
+pub fn parse_image_inspect(json_str: str) -> ImageInspectInfo fails { DockerApiError } {
+    let bytes = std.bytes.of_str(json_str)
+    let cur = std.json.Cursor.new(bytes)
+    let info = try {
+        let id = cur.str_or("Id", "")?
+        let repo_digests: Vec<str> = []
+        if cur.opt_field("RepoDigests")? is .Some(rd) {
+            let rdc = rd
+            while rdc.next_elem()? is .Some(elem) {
+                repo_digests.push(elem.as_str()?)
+            }
+        }
+        let repo_tags: Vec<str> = []
+        if cur.opt_field("RepoTags")? is .Some(rt) {
+            let rtc = rt
+            while rtc.next_elem()? is .Some(elem) {
+                repo_tags.push(elem.as_str()?)
+            }
+        }
+        ImageInspectInfo {
+            id,
+            repo_digests,
+            repo_tags,
+        }
+    } catch {
+        err => fail DockerApiError.MalformedJson { msg: err.format() },
+    }
+    if info.id.is_empty() {
+        fail DockerApiError.MissingField { field: "Id" }
+    }
+    info
+}
+
+/// Parse `POST /containers/create` response JSON to extract the new container `Id`.
+pub fn parse_create_container_id(json_str: str) -> str fails { DockerApiError } {
+    let bytes = std.bytes.of_str(json_str)
+    let cur = std.json.Cursor.new(bytes)
+    let id = try {
+        cur.str_or("Id", "")?
+    } catch {
+        err => fail DockerApiError.MalformedJson { msg: err.format() },
+    }
+    if id.is_empty() {
+        fail DockerApiError.MissingField { field: "Id" }
+    }
+    id
+}
+
+// ---------------------------------------------------------------------------
+// Lossless Container-Recreate Payload Builder
+// ---------------------------------------------------------------------------
+
+/// Build the JSON body for `POST /containers/create?name=<name>` from a full `GET /containers/{id}/json`
+/// response. Losslessly preserves mounts, binds, env, exposed ports, port bindings, labels, restart
+/// policy, devices, GPU `DeviceRequests`, sysctls, caps, DNS, shm_size, tmpfs, healthcheck, and
+/// primary network endpoint config (aliases, IPAMConfig, links, driver opts).
+pub fn build_recreate_payload(inspect_json: str, new_image_ref: str) -> str fails { DockerApiError } {
+    let bytes = std.bytes.of_str(inspect_json)
+    let root = std.json.Cursor.new(bytes)
+    let out = std.bytes.Bytes.with_capacity(inspect_json.len() + 64)
+    let has_config = true
+
+    try {
+        let old_id = root.str_or("Id", "")?
+        let old_short = bloodtower_core.short_id(old_id)
+        let opt_cfg = root.opt_field("Config")?
+        if opt_cfg is .None {
+            has_config = false
+        } else if opt_cfg is .Some(cfg_init) {
+            let cfg_c = cfg_init
+            out.push_byte('{')
+            let first = true
+            let wrote_image = false
+            let chosen_image = if new_image_ref.is_empty() {
+                cfg_c.str_or("Image", "")?
+            } else {
+                new_image_ref.clone()
+            }
+
+            // Copy all Config fields verbatim, overriding Image and dropping auto-generated short-ID Hostname.
+            while cfg_c.next_field()? is .Some(f) {
+                let key = f.key_str()?
+                if key == "Image" {
+                    if !first { out.push_byte(',') }
+                    first = false
+                    out.push_str("\"Image\":\"")
+                    out.push_str(bloodtower_core.json_escape(chosen_image))
+                    out.push_byte('"')
+                    wrote_image = true
+                    continue
+                }
+                if key == "Hostname" {
+                    let host_kind = f.value.kind()?
+                    if host_kind == std.json.Kind.Str {
+                        let h = f.value.as_str()?
+                        if !old_short.is_empty() && h == old_short {
+                            // Omit default container-ID hostname so Docker generates the new container's hostname.
+                            continue
+                        }
+                    }
+                }
+                if !first { out.push_byte(',') }
+                first = false
+                out.push_byte('"')
+                out.push_str(bloodtower_core.json_escape(key))
+                out.push_str("\":")
+                out.push_bytes(f.value.raw()?)
+            }
+
+            if !wrote_image && !chosen_image.is_empty() {
+                if !first { out.push_byte(',') }
+                first = false
+                out.push_str("\"Image\":\"")
+                out.push_str(bloodtower_core.json_escape(chosen_image))
+                out.push_byte('"')
+            }
+
+            // Preserve HostConfig verbatim (Mounts, Binds, PortBindings, RestartPolicy, Devices, DeviceRequests/GPU, etc.).
+            let network_mode = ""
+            if root.opt_field("HostConfig")? is .Some(hc_c) {
+                network_mode = hc_c.str_or("NetworkMode", "")?
+                if !first { out.push_byte(',') }
+                first = false
+                out.push_str("\"HostConfig\":")
+                out.push_bytes(hc_c.raw()?)
+            }
+
+            // Preserve primary NetworkingConfig unless network_mode forbids endpoint config (host / none / container:*).
+            if !network_mode_skips_endpoints(network_mode) {
+                let nets = extract_all_network_endpoints(root, old_short)?
+                if !nets.is_empty() {
+                    let primary_idx = find_primary_network_idx(nets, network_mode)
+                    let primary = nets[primary_idx]
+                    if !first { out.push_byte(',') }
+                    first = false
+                    out.push_str("\"NetworkingConfig\":{\"EndpointsConfig\":{\"")
+                    out.push_str(bloodtower_core.json_escape(primary.network))
+                    out.push_str("\":")
+                    out.push_str(primary.endpoint_json)
+                    out.push_str("}}")
+                }
+            }
+
+            out.push_byte('}')
+        }
+    } catch {
+        err => fail DockerApiError.MalformedJson { msg: err.format() },
+    }
+
+    if !has_config {
+        fail DockerApiError.MissingField { field: "Config" }
+    }
+
+    out.to_str() ?? "{}"
+}
+
+/// Extract secondary networks (if a container is attached to more than one network)
+/// so the runner can call `POST /networks/{net}/connect` after `POST /containers/create`.
+pub fn extract_extra_networks(inspect_json: str) -> Vec<ExtraNetworkAttachment> fails { DockerApiError } {
+    let bytes = std.bytes.of_str(inspect_json)
+    let root = std.json.Cursor.new(bytes)
+    let extras: Vec<ExtraNetworkAttachment> = []
+    try {
+        let old_id = root.str_or("Id", "")?
+        let old_short = bloodtower_core.short_id(old_id)
+        let network_mode = ""
+        if root.opt_field("HostConfig")? is .Some(hc) {
+            network_mode = hc.str_or("NetworkMode", "")?
+        }
+        if network_mode_skips_endpoints(network_mode) {
+            return extras
+        }
+        let all = extract_all_network_endpoints(root, old_short)?
+        if all.len() <= 1 {
+            return extras
+        }
+        let primary_idx = find_primary_network_idx(all, network_mode)
+        for i in 0..all.len() {
+            if i != primary_idx {
+                extras.push(all[i].clone())
+            }
+        }
+    } catch {
+        err => fail DockerApiError.MalformedJson { msg: err.format() },
+    }
+    extras
+}
+
+/// Build the JSON body for `POST /networks/{net}/connect`.
+pub fn build_network_connect_payload(container_id: str, endpoint_json: str) -> str {
+    let esc_id = bloodtower_core.json_escape(container_id)
+    "{\"Container\":\"${esc_id}\",\"EndpointConfig\":${endpoint_json}}"
+}
+
+priv fn network_mode_skips_endpoints(network_mode: str) -> bool {
+    let lower = std.text.ascii_lower_str(network_mode.trim())
+    lower == "host" || lower == "none" || lower.starts_with("container:")
+}
+
+priv fn find_primary_network_idx(nets: [ExtraNetworkAttachment], network_mode: str) -> u64 {
+    for i in 0..nets.len() {
+        if nets[i].network == network_mode {
+            return i
+        }
+    }
+    0
+}
+
+priv fn extract_all_network_endpoints(
+    root: std.json.Cursor,
+    old_short_id: str,
+) -> Vec<ExtraNetworkAttachment> fails { std.json.Bad } {
+    let out: Vec<ExtraNetworkAttachment> = []
+    let .Some(ns) = root.opt_field("NetworkSettings")? else { return out }
+    let .Some(nets_c) = ns.opt_field("Networks")? else { return out }
+    while nets_c.next_field()? is .Some(nf) {
+        let net_name = nf.key_str()?
+        let ep_json = sanitize_endpoint_config(nf.value, old_short_id)?
+        out.push(ExtraNetworkAttachment {
+            network: net_name,
+            endpoint_json: ep_json,
+        })
+    }
+    out
+}
+
+/// Keep user-configured endpoint fields (`IPAMConfig`, `Links`, `Aliases` minus old container short ID, `DriverOpts`)
+/// while stripping ephemeral runtime fields (`EndpointID`, `Gateway`, `IPAddress`, `NetworkID`, etc.).
+priv fn sanitize_endpoint_config(ep: std.json.Cursor, old_short_id: str) -> str fails { std.json.Bad } {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_byte('{')
+    let first = true
+    let cur = ep
+    while cur.next_field()? is .Some(f) {
+        let key = f.key_str()?
+        if key == "IPAMConfig" || key == "Links" || key == "DriverOpts" {
+            let kind = f.value.kind()?
+            if kind != std.json.Kind.Null {
+                if !first { out.push_byte(',') }
+                first = false
+                out.push_byte('"')
+                out.push_str(key)
+                out.push_str("\":")
+                out.push_bytes(f.value.raw()?)
+            }
+        } else if key == "Aliases" {
+            let kind = f.value.kind()?
+            if kind == std.json.Kind.Array {
+                let kept: Vec<str> = []
+                let arr_c = f.value
+                while arr_c.next_elem()? is .Some(el) {
+                    let alias = el.as_str()?
+                    if !old_short_id.is_empty() && alias == old_short_id {
+                        continue
+                    }
+                    kept.push(alias)
+                }
+                if !kept.is_empty() {
+                    if !first { out.push_byte(',') }
+                    first = false
+                    out.push_str("\"Aliases\":[")
+                    for i in 0..kept.len() {
+                        if i > 0 { out.push_byte(',') }
+                        out.push_byte('"')
+                        out.push_str(bloodtower_core.json_escape(kept[i]))
+                        out.push_byte('"')
+                    }
+                    out.push_byte(']')
+                }
+            }
+        }
+    }
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+priv fn parse_string_map(opt_c: Option<std.json.Cursor>) -> Map<str, str> fails { std.json.Bad } {
+    let m: Map<str, str> = Map.new()
+    let .Some(c) = opt_c else { return m }
+    let kind = c.kind()?
+    if kind != std.json.Kind.Object { return m }
+    while c.next_field()? is .Some(f) {
+        let k = f.key_str()?
+        if f.value.kind()? == std.json.Kind.Str {
+            let v = f.value.as_str()?
+            m.insert(move k, move v)
+        }
+    }
+    m
+}
+
+priv fn is_matching_self_id(container_id: str, self_id_hint: str) -> bool {
+    let hint = self_id_hint.trim()
+    if hint.is_empty() || container_id.is_empty() {
+        return false
+    }
+    if container_id == hint {
+        return true
+    }
+    if hint.len() >= 12 && container_id.starts_with(hint) {
+        return true
+    }
+    false
+}
+
+priv fn find_crlf_crlf(raw: [u8]) -> Option<u64> {
+    if raw.len() < 4 { return .None }
+    let limit = raw.len() - 3
+    for i in 0..limit {
+        if raw[i] == '\r' && raw[i + 1] == '\n' && raw[i + 2] == '\r' && raw[i + 3] == '\n' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn parse_status_line(line: str) -> u16 fails { DockerApiError } {
+    let parts = line.split(" ")
+    if parts.len() < 2 {
+        fail DockerApiError.MalformedHttp { msg: "invalid HTTP status line: '${line}'" }
+    }
+    let .Some(code) = try_parse_u64(parts[1]) else {
+        fail DockerApiError.MalformedHttp { msg: "invalid HTTP status code: '${parts[1]}'" }
+    }
+    if code < 100 || code > 599 {
+        fail DockerApiError.MalformedHttp { msg: "HTTP status out of range: ${code}" }
+    }
+    code.to_u16()
+}
+
+priv fn decode_chunked_body(raw: [u8]) -> Vec<u8> fails { DockerApiError } {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let pos: u64 = 0
+    while pos < raw.len() {
+        let crlf_opt = find_crlf_from(raw, pos)
+        let .Some(line_end) = crlf_opt else {
+            break
+        }
+        let size_line = std.text.from_utf8_lossy(raw[pos..line_end])
+        let size_tok = if size_line.contains(";") {
+            size_line.split(";")[0].trim()
+        } else {
+            size_line.trim()
+        }
+        let .Some(chunk_len) = parse_hex_u64(size_tok) else {
+            fail DockerApiError.MalformedHttp { msg: "invalid chunk size '${size_tok}'" }
+        }
+        pos = line_end + 2
+        if chunk_len == 0 {
+            break
+        }
+        if pos + chunk_len > raw.len() {
+            let rem = raw.len() - pos
+            out.push_bytes(raw[pos..(pos + rem)])
+            break
+        }
+        out.push_bytes(raw[pos..(pos + chunk_len)])
+        pos += chunk_len
+        if pos + 2 <= raw.len() && raw[pos] == '\r' && raw[pos + 1] == '\n' {
+            pos += 2
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn find_crlf_from(raw: [u8], start: u64) -> Option<u64> {
+    if raw.len() < 2 || start >= raw.len() - 1 { return .None }
+    let limit = raw.len() - 1
+    for i in start..limit {
+        if raw[i] == '\r' && raw[i + 1] == '\n' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn parse_hex_u64(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    let acc: u64 = 0
+    let bytes = std.bytes.of_str(s)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        let digit: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a').to_u64() + 10
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A').to_u64() + 10
+        } else {
+            return .None
+        }
+        acc = acc * 16 + digit
+    }
+    .Some(acc)
+}
+
+priv fn slice_contains_str(xs: [str], needle: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == needle { return true }
+    }
+    false
+}
+
+priv fn try_parse_u64(s: str) -> Option<u64> {
+    try {
+        .Some(std.num.parse_u64(s)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+}
+
+priv fn hex_upper(nibble: u8) -> u8 {
+    let v = nibble & 0x0fu8
+    if v < 10u8 { '0' + v } else { 'A' + (v - 10u8) }
+}

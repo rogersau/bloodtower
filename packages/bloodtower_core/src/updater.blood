@@ -1,0 +1,364 @@
+namespace bloodtower_core.updater
+
+/// Explicit phase of a single container's update & rollback lifecycle.
+@derive(Copy, Eq, Hash, Show)
+pub enum UpdatePhase {
+    Idle,
+    PullingImage,
+    InspectingPulledImage,
+    StoppingOld,
+    RenamingOld,
+    CreatingNew,
+    StartingNew,
+    VerifyingNew,
+    RemovingOld,
+    CleaningOldImage,
+    RollingBackRemoveNew,
+    RollingBackRenameOld,
+    RollingBackStartOld,
+    Finished,
+}
+
+/// Terminal outcome of an update attempt for one container.
+@derive(Eq, Hash, Show)
+pub enum UpdateOutcome {
+    SkippedUnchanged,
+    DryRunUpdateAvailable,
+    Updated { cleaned_old_image: bool },
+    RolledBack { reason: str },
+    Failed { reason: str, old_restored: bool },
+}
+
+/// Pure command emitted by the state machine for the runtime executor to perform.
+@derive(Eq, Show)
+pub enum UpdateEffect {
+    PullImage { image_ref: str },
+    InspectPulledImage { image_ref: str },
+    StopOld { id: str, signal: Option<str>, timeout_secs: u64 },
+    RenameOldToBackup { id: str, backup_name: str },
+    CreateNew { name: str, image_ref: str },
+    StartNew { id: str },
+    VerifyNew { id: str, timeout_secs: u64 },
+    RemoveOld { id: str },
+    RemoveOldImage { image_id: str },
+    RollbackRemoveNew { id: str },
+    RollbackRenameOld { id: str, original_name: str },
+    RollbackStartOld { id: str },
+    Finish { outcome: UpdateOutcome },
+}
+
+/// Event returned by the runtime executor after performing an `UpdateEffect`.
+@derive(Eq, Show)
+pub enum UpdateEvent {
+    Start,
+    PullOk,
+    PullErr { reason: str },
+    ImageInspected { image_id: str, repo_digests: Vec<str> },
+    ImageInspectErr { reason: str },
+    StopOk,
+    StopErr { reason: str },
+    RenameOk,
+    RenameErr { reason: str },
+    CreateOk { new_id: str },
+    CreateErr { reason: str },
+    StartOk,
+    StartErr { reason: str },
+    VerifyHealthy,
+    VerifyUnhealthy { reason: str },
+    RemoveOldOk,
+    RemoveOldErr { reason: str },
+    RemoveImageOk,
+    RemoveImageErr { reason: str },
+    RollbackRemoveNewDone,
+    RollbackRenameOldOk,
+    RollbackRenameOldErr { reason: str },
+    RollbackStartOldOk,
+    RollbackStartOldErr { reason: str },
+}
+
+/// Configuration for a single container update run.
+@derive(Eq, Show)
+pub struct UpdatePlan {
+    pub container_id: str,
+    pub container_name: str,
+    pub image_ref: str,
+    pub old_image_id: str,
+    pub old_repo_digests: Vec<str> = [],
+    pub was_running: bool = true,
+    pub monitor_only: bool = false,
+    pub cleanup: bool = true,
+    pub revive_stopped: bool = false,
+    pub no_pull: bool = false,
+    pub no_restart: bool = false,
+    pub stop_signal: Option<str> = .None,
+    pub stop_timeout_secs: u64 = 10,
+    pub health_timeout_secs: u64 = 30,
+}
+
+/// Pure, deterministic state machine governing container update and automatic rollback.
+@derive(Eq, Show)
+pub struct UpdateMachine {
+    pub plan: UpdatePlan,
+    pub backup_name: str,
+    pub phase: UpdatePhase = UpdatePhase.Idle,
+    pub new_image_id: str = "",
+    pub new_container_id: str = "",
+    pub old_stopped: bool = false,
+    pub old_renamed: bool = false,
+    pub new_created: bool = false,
+    pub new_started: bool = false,
+    pub new_verified: bool = false,
+    pub old_removed: bool = false,
+    pub old_image_removed: bool = false,
+    pub rollback_reason: str = "",
+    pub outcome: Option<UpdateOutcome> = .None,
+}
+
+/// Construct a new `UpdateMachine` for a container update plan.
+pub fn UpdateMachine.new(move plan: UpdatePlan) -> UpdateMachine {
+    let clean_name = bloodtower_core.normalize_container_name(plan.container_name)
+    let short = bloodtower_core.short_id(plan.container_id)
+    let backup = "${clean_name}.bloodtower-old-${short}"
+    UpdateMachine {
+        plan: UpdatePlan { container_name: clean_name, ..plan },
+        backup_name: backup,
+    }
+}
+
+/// Safety invariant checked across all states (used by `verify` property and model tests):
+/// 1. Old container is NEVER removed unless the new container was verified healthy/running (or not started because stopped + !revive_stopped).
+/// 2. Old image is NEVER removed unless the old container was removed and cleanup is enabled.
+/// 3. In monitor-only mode, zero container/image mutations ever happen.
+/// 4. A rolled-back or failed update NEVER removes the old container or old image.
+pub fn UpdateMachine.invariants_hold(m: UpdateMachine) -> bool {
+    let should_start_new = (m.plan.was_running || m.plan.revive_stopped) && !m.plan.no_restart
+    if m.old_removed {
+        if !m.new_created { return false }
+        if should_start_new && !m.new_verified { return false }
+    }
+    if m.old_image_removed {
+        if !m.old_removed || !m.plan.cleanup { return false }
+    }
+    if m.plan.monitor_only {
+        if m.old_stopped || m.old_renamed || m.new_created || m.new_started || m.old_removed || m.old_image_removed {
+            return false
+        }
+    }
+    if m.outcome is .Some(UpdateOutcome.RolledBack { .. }) {
+        if m.old_removed || m.old_image_removed { return false }
+    }
+    if m.outcome is .Some(UpdateOutcome.SkippedUnchanged) {
+        if m.old_stopped || m.old_renamed || m.new_created || m.old_removed || m.old_image_removed {
+            return false
+        }
+    }
+    true
+}
+
+/// Advance the update state machine by one event and emit the next `UpdateEffect`.
+pub fn UpdateMachine.step(mut m: UpdateMachine, ev: UpdateEvent) -> UpdateEffect {
+    let should_start_new = (m.plan.was_running || m.plan.revive_stopped) && !m.plan.no_restart
+
+    match (m.phase, ev) {
+        (UpdatePhase.Idle, UpdateEvent.Start) => {
+            if m.plan.no_pull {
+                m.phase = UpdatePhase.InspectingPulledImage
+                UpdateEffect.InspectPulledImage { image_ref: m.plan.image_ref.clone() }
+            } else {
+                m.phase = UpdatePhase.PullingImage
+                UpdateEffect.PullImage { image_ref: m.plan.image_ref.clone() }
+            }
+        }
+
+        (UpdatePhase.PullingImage, UpdateEvent.PullOk) => {
+            m.phase = UpdatePhase.InspectingPulledImage
+            UpdateEffect.InspectPulledImage { image_ref: m.plan.image_ref.clone() }
+        }
+        (UpdatePhase.PullingImage, UpdateEvent.PullErr { reason }) => {
+            finish_with(mut m, UpdateOutcome.Failed { reason: reason.clone(), old_restored: true })
+        }
+
+        (UpdatePhase.InspectingPulledImage, UpdateEvent.ImageInspected { image_id, repo_digests }) => {
+            m.new_image_id = image_id.clone()
+            let changed = bloodtower_core.docker_api.image_needs_update(
+                m.plan.old_image_id,
+                image_id,
+                m.plan.old_repo_digests,
+                repo_digests,
+            )
+            if !changed {
+                return finish_with(mut m, UpdateOutcome.SkippedUnchanged)
+            }
+            if m.plan.monitor_only {
+                return finish_with(mut m, UpdateOutcome.DryRunUpdateAvailable)
+            }
+            if m.plan.was_running {
+                m.phase = UpdatePhase.StoppingOld
+                UpdateEffect.StopOld {
+                    id: m.plan.container_id.clone(),
+                    signal: m.plan.stop_signal.clone(),
+                    timeout_secs: m.plan.stop_timeout_secs,
+                }
+            } else {
+                m.phase = UpdatePhase.RenamingOld
+                UpdateEffect.RenameOldToBackup {
+                    id: m.plan.container_id.clone(),
+                    backup_name: m.backup_name.clone(),
+                }
+            }
+        }
+        (UpdatePhase.InspectingPulledImage, UpdateEvent.ImageInspectErr { reason }) => {
+            finish_with(mut m, UpdateOutcome.Failed { reason: reason.clone(), old_restored: true })
+        }
+
+        (UpdatePhase.StoppingOld, UpdateEvent.StopOk) => {
+            m.old_stopped = true
+            m.phase = UpdatePhase.RenamingOld
+            UpdateEffect.RenameOldToBackup {
+                id: m.plan.container_id.clone(),
+                backup_name: m.backup_name.clone(),
+            }
+        }
+        (UpdatePhase.StoppingOld, UpdateEvent.StopErr { reason }) => {
+            finish_with(mut m, UpdateOutcome.Failed { reason: reason.clone(), old_restored: true })
+        }
+
+        (UpdatePhase.RenamingOld, UpdateEvent.RenameOk) => {
+            m.old_renamed = true
+            m.phase = UpdatePhase.CreatingNew
+            UpdateEffect.CreateNew {
+                name: m.plan.container_name.clone(),
+                image_ref: m.plan.image_ref.clone(),
+            }
+        }
+        (UpdatePhase.RenamingOld, UpdateEvent.RenameErr { reason }) => {
+            if m.old_stopped && m.plan.was_running {
+                m.rollback_reason = "rename old failed: ${reason}"
+                m.phase = UpdatePhase.RollingBackStartOld
+                UpdateEffect.RollbackStartOld { id: m.plan.container_id.clone() }
+            } else {
+                finish_with(mut m, UpdateOutcome.Failed { reason: reason.clone(), old_restored: true })
+            }
+        }
+
+        (UpdatePhase.CreatingNew, UpdateEvent.CreateOk { new_id }) => {
+            m.new_created = true
+            m.new_container_id = new_id.clone()
+            if should_start_new {
+                m.phase = UpdatePhase.StartingNew
+                UpdateEffect.StartNew { id: new_id.clone() }
+            } else {
+                // Stopped container with revive_stopped=false: no start/health verify required.
+                m.phase = UpdatePhase.RemovingOld
+                UpdateEffect.RemoveOld { id: m.plan.container_id.clone() }
+            }
+        }
+        (UpdatePhase.CreatingNew, UpdateEvent.CreateErr { reason }) => {
+            m.rollback_reason = "create new failed: ${reason}"
+            m.phase = UpdatePhase.RollingBackRenameOld
+            UpdateEffect.RollbackRenameOld {
+                id: m.plan.container_id.clone(),
+                original_name: m.plan.container_name.clone(),
+            }
+        }
+
+        (UpdatePhase.StartingNew, UpdateEvent.StartOk) => {
+            m.new_started = true
+            m.phase = UpdatePhase.VerifyingNew
+            UpdateEffect.VerifyNew {
+                id: m.new_container_id.clone(),
+                timeout_secs: m.plan.health_timeout_secs,
+            }
+        }
+        (UpdatePhase.StartingNew, UpdateEvent.StartErr { reason }) => {
+            m.rollback_reason = "start new failed: ${reason}"
+            m.phase = UpdatePhase.RollingBackRemoveNew
+            UpdateEffect.RollbackRemoveNew { id: m.new_container_id.clone() }
+        }
+
+        (UpdatePhase.VerifyingNew, UpdateEvent.VerifyHealthy) => {
+            m.new_verified = true
+            m.phase = UpdatePhase.RemovingOld
+            UpdateEffect.RemoveOld { id: m.plan.container_id.clone() }
+        }
+        (UpdatePhase.VerifyingNew, UpdateEvent.VerifyUnhealthy { reason }) => {
+            m.rollback_reason = "new container unhealthy: ${reason}"
+            m.phase = UpdatePhase.RollingBackRemoveNew
+            UpdateEffect.RollbackRemoveNew { id: m.new_container_id.clone() }
+        }
+
+        (UpdatePhase.RemovingOld, UpdateEvent.RemoveOldOk) => {
+            m.old_removed = true
+            if m.plan.cleanup && !m.plan.old_image_id.is_empty() && m.plan.old_image_id != m.new_image_id {
+                m.phase = UpdatePhase.CleaningOldImage
+                UpdateEffect.RemoveOldImage { image_id: m.plan.old_image_id.clone() }
+            } else {
+                finish_with(mut m, UpdateOutcome.Updated { cleaned_old_image: false })
+            }
+        }
+        (UpdatePhase.RemovingOld, UpdateEvent.RemoveOldErr { .. }) => {
+            // New container is already running & verified; treat old container removal error as non-fatal updated without image cleanup.
+            finish_with(mut m, UpdateOutcome.Updated { cleaned_old_image: false })
+        }
+
+        (UpdatePhase.CleaningOldImage, UpdateEvent.RemoveImageOk) => {
+            m.old_image_removed = true
+            finish_with(mut m, UpdateOutcome.Updated { cleaned_old_image: true })
+        }
+        (UpdatePhase.CleaningOldImage, UpdateEvent.RemoveImageErr { .. }) => {
+            // Image may still be referenced by another container; update still succeeded.
+            finish_with(mut m, UpdateOutcome.Updated { cleaned_old_image: false })
+        }
+
+        // --- Rollback sequence ---
+        (UpdatePhase.RollingBackRemoveNew, UpdateEvent.RollbackRemoveNewDone) => {
+            m.phase = UpdatePhase.RollingBackRenameOld
+            UpdateEffect.RollbackRenameOld {
+                id: m.plan.container_id.clone(),
+                original_name: m.plan.container_name.clone(),
+            }
+        }
+        (UpdatePhase.RollingBackRenameOld, UpdateEvent.RollbackRenameOldOk) => {
+            m.old_renamed = false
+            if m.old_stopped && m.plan.was_running {
+                m.phase = UpdatePhase.RollingBackStartOld
+                UpdateEffect.RollbackStartOld { id: m.plan.container_id.clone() }
+            } else {
+                finish_with(mut m, UpdateOutcome.RolledBack { reason: m.rollback_reason.clone() })
+            }
+        }
+        (UpdatePhase.RollingBackRenameOld, UpdateEvent.RollbackRenameOldErr { reason }) => {
+            finish_with(mut m, UpdateOutcome.Failed {
+                reason: "${m.rollback_reason}; rollback rename failed: ${reason}",
+                old_restored: false,
+            })
+        }
+        (UpdatePhase.RollingBackStartOld, UpdateEvent.RollbackStartOldOk) => {
+            m.old_stopped = false
+            finish_with(mut m, UpdateOutcome.RolledBack { reason: m.rollback_reason.clone() })
+        }
+        (UpdatePhase.RollingBackStartOld, UpdateEvent.RollbackStartOldErr { reason }) => {
+            finish_with(mut m, UpdateOutcome.Failed {
+                reason: "${m.rollback_reason}; rollback start failed: ${reason}",
+                old_restored: false,
+            })
+        }
+
+        _ => {
+            let cur = match m.outcome {
+                .Some(o) => o.clone(),
+                .None => UpdateOutcome.Failed {
+                    reason: "unexpected state transition",
+                    old_restored: !m.old_removed && !m.old_stopped,
+                },
+            }
+            finish_with(mut m, cur)
+        }
+    }
+}
+
+priv fn finish_with(mut m: UpdateMachine, outcome: UpdateOutcome) -> UpdateEffect {
+    m.phase = UpdatePhase.Finished
+    m.outcome = .Some(outcome.clone())
+    UpdateEffect.Finish { outcome: outcome.clone() }
+}

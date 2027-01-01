@@ -1,0 +1,464 @@
+namespace bloodtower_core.config
+
+/// Runtime configuration parsed from Watchtower / BloodTower environment variables and CLI flags.
+@derive(Eq, Show)
+pub struct TowerConfig {
+    pub socket_path: str = "/var/run/docker.sock",
+    pub bind_addr: str = "0.0.0.0",
+    pub port: u16 = 8080u16,
+    pub db_path: str = "/data/bloodtower.db",
+    pub schedule: Option<str> = .None,
+    pub poll_interval_secs: u64 = 86400,
+    pub tz: str = "UTC",
+    pub label_enable: bool = false,
+    pub monitor_only: bool = false,
+    pub cleanup: bool = false,
+    pub include_stopped: bool = false,
+    pub revive_stopped: bool = false,
+    pub include_restarting: bool = false,
+    pub rolling_restart: bool = false,
+    pub run_once: bool = false,
+    pub stop_timeout_secs: u64 = 10,
+    pub health_timeout_secs: u64 = 30,
+    pub scope: Option<str> = .None,
+    pub webhook_url: Option<str> = .None,
+    pub disable_containers: Vec<str> = [],
+    pub target_containers: Vec<str> = [],
+}
+
+/// Summary of a Docker container used for filtering and dependency ordering.
+@derive(Eq, Show)
+pub struct ContainerSummary {
+    pub id: str,
+    pub name: str,
+    pub image: str,
+    pub image_id: str,
+    pub state: str,
+    pub labels: Map<str, str> = Map.new(),
+    pub network_mode: str = "",
+    pub is_self: bool = false,
+}
+
+/// Result of applying BloodTower / Watchtower filtering policy to a container.
+@derive(Eq, Show)
+pub enum FilterDecision {
+    Update,
+    MonitorOnly,
+    Skip { reason: str },
+}
+
+/// Effective per-container runtime options derived from labels + global config.
+@derive(Eq, Show)
+pub struct ContainerPolicy {
+    pub decision: FilterDecision,
+    pub stop_signal: Option<str> = .None,
+    pub no_pull: bool = false,
+    pub no_restart: bool = false,
+}
+
+/// Parse a `TowerConfig` from an environment key-value map.
+/// Supports standard `WATCHTOWER_*` env vars plus `BLOODTOWER_*` overrides.
+pub fn config_from_env(env: Map<str, str>) -> TowerConfig {
+    let cfg = TowerConfig {}
+
+    // Socket path: BLOODTOWER_SOCKET > DOCKER_HOST (unix://...) > default.
+    if lookup_nonempty(env, "DOCKER_HOST") is .Some(dh) {
+        cfg.socket_path = parse_docker_host_socket(dh)
+    }
+    if lookup_nonempty(env, "BLOODTOWER_SOCKET") is .Some(sp) {
+        cfg.socket_path = parse_docker_host_socket(sp)
+    }
+
+    if lookup_nonempty(env, "BLOODTOWER_BIND") is .Some(b) {
+        cfg.bind_addr = b
+    }
+    if lookup_nonempty(env, "BLOODTOWER_PORT") is .Some(p_str) {
+        if parse_u16_str(p_str) is .Some(p) {
+            cfg.port = p
+        }
+    }
+    if lookup_nonempty(env, "BLOODTOWER_DB") is .Some(db) {
+        cfg.db_path = db
+    }
+    if lookup_nonempty(env, "TZ") is .Some(tz) {
+        cfg.tz = tz
+    }
+
+    if lookup_pair(env, "BLOODTOWER_SCHEDULE", "WATCHTOWER_SCHEDULE") is .Some(sched) {
+        cfg.schedule = .Some(sched)
+    }
+    if lookup_pair(env, "BLOODTOWER_POLL_INTERVAL", "WATCHTOWER_POLL_INTERVAL") is .Some(iv) {
+        if parse_u64_str(iv) is .Some(secs) {
+            if secs > 0 { cfg.poll_interval_secs = secs }
+        }
+    }
+    if lookup_bool_pair(env, "BLOODTOWER_LABEL_ENABLE", "WATCHTOWER_LABEL_ENABLE") is .Some(v) {
+        cfg.label_enable = v
+    }
+    if lookup_bool_pair(env, "BLOODTOWER_MONITOR_ONLY", "WATCHTOWER_MONITOR_ONLY") is .Some(v) {
+        cfg.monitor_only = v
+    }
+    if lookup_bool_pair(env, "BLOODTOWER_DRY_RUN", "WATCHTOWER_MONITOR_ONLY") is .Some(v) {
+        if v { cfg.monitor_only = true }
+    }
+    if lookup_bool_pair(env, "BLOODTOWER_CLEANUP", "WATCHTOWER_CLEANUP") is .Some(v) {
+        cfg.cleanup = v
+    }
+    if lookup_bool_pair(env, "BLOODTOWER_INCLUDE_STOPPED", "WATCHTOWER_INCLUDE_STOPPED") is .Some(v) {
+        cfg.include_stopped = v
+    }
+    if lookup_bool_pair(env, "BLOODTOWER_REVIVE_STOPPED", "WATCHTOWER_REVIVE_STOPPED") is .Some(v) {
+        cfg.revive_stopped = v
+    }
+    if lookup_bool_pair(env, "BLOODTOWER_INCLUDE_RESTARTING", "WATCHTOWER_INCLUDE_RESTARTING") is .Some(v) {
+        cfg.include_restarting = v
+    }
+    if lookup_bool_pair(env, "BLOODTOWER_ROLLING_RESTART", "WATCHTOWER_ROLLING_RESTART") is .Some(v) {
+        cfg.rolling_restart = v
+    }
+    if lookup_bool_pair(env, "BLOODTOWER_RUN_ONCE", "WATCHTOWER_RUN_ONCE") is .Some(v) {
+        cfg.run_once = v
+    }
+    if lookup_pair(env, "BLOODTOWER_STOP_TIMEOUT", "WATCHTOWER_TIMEOUT") is .Some(t) {
+        if parse_duration_secs(t) is .Some(secs) {
+            cfg.stop_timeout_secs = secs
+        }
+    }
+    if lookup_pair(env, "BLOODTOWER_HEALTH_TIMEOUT", "WATCHTOWER_HEALTH_TIMEOUT") is .Some(t) {
+        if parse_duration_secs(t) is .Some(secs) {
+            cfg.health_timeout_secs = secs
+        }
+    }
+    if lookup_pair(env, "BLOODTOWER_SCOPE", "WATCHTOWER_SCOPE") is .Some(sc) {
+        cfg.scope = .Some(sc)
+    }
+    if lookup_pair(env, "BLOODTOWER_WEBHOOK_URL", "WATCHTOWER_NOTIFICATION_URL") is .Some(u) {
+        cfg.webhook_url = .Some(u)
+    }
+    if lookup_pair(env, "BLOODTOWER_DISABLE_CONTAINERS", "WATCHTOWER_DISABLE_CONTAINERS") is .Some(raw) {
+        cfg.disable_containers = split_csv_or_spaces(raw)
+    }
+
+    cfg
+}
+
+/// Normalize `unix:///var/run/docker.sock` or raw socket paths.
+pub fn parse_docker_host_socket(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.starts_with("unix://") {
+        let rest: view str = trimmed[7..]
+        return rest.to_owned()
+    }
+    trimmed
+}
+
+/// Parse duration string like `"10"`, `"10s"`, `"2m"` into seconds.
+pub fn parse_duration_secs(raw: str) -> Option<u64> {
+    let t = raw.trim()
+    if t.is_empty() { return .None }
+    if t.ends_with("ms") {
+        let head: view str = t[..(t.len() - 2)]
+        let .Some(ms) = parse_u64_str(head.to_owned()) else { return .None }
+        return .Some(if ms == 0 { 0 } else { (ms + 999) / 1000 })
+    }
+    if t.ends_with("s") {
+        let head: view str = t[..(t.len() - 1)]
+        return parse_u64_str(head.to_owned())
+    }
+    if t.ends_with("m") {
+        let head: view str = t[..(t.len() - 1)]
+        let .Some(m) = parse_u64_str(head.to_owned()) else { return .None }
+        return .Some(m * 60)
+    }
+    if t.ends_with("h") {
+        let head: view str = t[..(t.len() - 1)]
+        let .Some(h) = parse_u64_str(head.to_owned()) else { return .None }
+        return .Some(h * 3600)
+    }
+    parse_u64_str(t)
+}
+
+/// Resolve a label with BloodTower taking precedence over Watchtower.
+pub fn resolve_label(labels: Map<str, str>, bt_key: str, wt_key: str) -> Option<str> {
+    if labels.get_view(bt_key) is .Some(v) {
+        return .Some(v.to_owned())
+    }
+    if labels.get_view(wt_key) is .Some(v) {
+        return .Some(v.to_owned())
+    }
+    .None
+}
+
+/// Evaluate whether a container should be updated, monitored-only, or skipped.
+pub fn evaluate_container(cfg: TowerConfig, c: ContainerSummary) -> ContainerPolicy {
+    let norm_name = bloodtower_core.normalize_container_name(c.name)
+    let stop_sig = resolve_label(c.labels, bloodtower_core.LABEL_BT_STOP_SIGNAL, bloodtower_core.LABEL_WT_STOP_SIGNAL)
+    let no_pull = match resolve_label(c.labels, bloodtower_core.LABEL_BT_NO_PULL, bloodtower_core.LABEL_WT_NO_PULL) {
+        .Some(v) => bloodtower_core.parse_bool_str(v) ?? false,
+        .None => false,
+    }
+    let no_restart = match resolve_label(c.labels, bloodtower_core.LABEL_BT_NO_RESTART, bloodtower_core.LABEL_WT_NO_RESTART) {
+        .Some(v) => bloodtower_core.parse_bool_str(v) ?? false,
+        .None => false,
+    }
+
+    // 1. Explicit disable list check.
+    for i in 0..cfg.disable_containers.len() {
+        let dis = bloodtower_core.normalize_container_name(cfg.disable_containers[i])
+        if dis == norm_name || dis == c.id {
+            return skip_policy("disabled by config", stop_sig, no_pull, no_restart)
+        }
+    }
+
+    // 2. Explicit target container allowlist (when CLI names specific containers).
+    if !cfg.target_containers.is_empty() {
+        let matched = for i in 0..cfg.target_containers.len() {
+            let tgt = bloodtower_core.normalize_container_name(cfg.target_containers[i])
+            if tgt == norm_name || tgt == c.id {
+                break true
+            }
+        } else {
+            false
+        }
+        if !matched {
+            return skip_policy("not in target list", stop_sig, no_pull, no_restart)
+        }
+    }
+
+    // 3. Scope matching.
+    let label_scope = resolve_label(c.labels, bloodtower_core.LABEL_BT_SCOPE, bloodtower_core.LABEL_WT_SCOPE)
+    match cfg.scope {
+        .Some(wanted_scope) => {
+            match label_scope {
+                .Some(c_scope) => {
+                    if c_scope != wanted_scope {
+                        return skip_policy("scope mismatch", stop_sig, no_pull, no_restart)
+                    }
+                }
+                .None => return skip_policy("missing required scope label", stop_sig, no_pull, no_restart),
+            }
+        }
+        .None => {
+            if label_scope is .Some(c_scope) {
+                if !c_scope.is_empty() {
+                    return skip_policy("scoped to another instance", stop_sig, no_pull, no_restart)
+                }
+            }
+        }
+    }
+
+    // 4. Container state filter (running vs stopped vs restarting).
+    let st = std.text.ascii_lower_str(c.state)
+    if st == "running" {
+        // Always eligible by state.
+    } else if st == "restarting" {
+        if !cfg.include_restarting {
+            return skip_policy("restarting container excluded", stop_sig, no_pull, no_restart)
+        }
+    } else if st == "exited" || st == "created" || st == "stopped" || st == "paused" {
+        if !cfg.include_stopped {
+            return skip_policy("stopped container excluded", stop_sig, no_pull, no_restart)
+        }
+    } else {
+        return skip_policy("container state '${c.state}' not eligible", stop_sig, no_pull, no_restart)
+    }
+
+    // 5. Enable / opt-in label policy.
+    let enable_label = resolve_label(c.labels, bloodtower_core.LABEL_BT_ENABLE, bloodtower_core.LABEL_WT_ENABLE)
+    match enable_label {
+        .Some(v) => {
+            let parsed = bloodtower_core.parse_bool_str(v) ?? false
+            if !parsed {
+                return skip_policy("disabled by label", stop_sig, no_pull, no_restart)
+            }
+        }
+        .None => {
+            if cfg.label_enable {
+                return skip_policy("label-enable active and container not opted in", stop_sig, no_pull, no_restart)
+            }
+        }
+    }
+
+    // 6. Monitor-only / dry-run check.
+    let label_monitor = match resolve_label(c.labels, bloodtower_core.LABEL_BT_MONITOR_ONLY, bloodtower_core.LABEL_WT_MONITOR_ONLY) {
+        .Some(v) => bloodtower_core.parse_bool_str(v) ?? false,
+        .None => false,
+    }
+    let decision = if cfg.monitor_only || label_monitor {
+        FilterDecision.MonitorOnly
+    } else {
+        FilterDecision.Update
+    }
+
+    ContainerPolicy {
+        decision,
+        stop_signal: stop_sig,
+        no_pull,
+        no_restart,
+    }
+}
+
+/// Extract dependency container names for a container from `depends-on` labels and `network_mode: container:<ref>`.
+pub fn container_dependencies(c: ContainerSummary) -> Vec<str> {
+    let deps: Vec<str> = []
+    if resolve_label(c.labels, bloodtower_core.LABEL_BT_DEPENDS_ON, bloodtower_core.LABEL_WT_DEPENDS_ON) is .Some(raw) {
+        let items = split_csv_or_spaces(raw)
+        for i in 0..items.len() {
+            let name = bloodtower_core.normalize_container_name(items[i])
+            if !name.is_empty() && !deps.contains(name) {
+                deps.push(name)
+            }
+        }
+    }
+    if c.network_mode.starts_with("container:") {
+        let target: view str = c.network_mode[10..]
+        let norm = bloodtower_core.normalize_container_name(target.to_owned())
+        if !norm.is_empty() && !deps.contains(norm) {
+            deps.push(norm)
+        }
+    }
+    deps
+}
+
+/// Order containers safely for update:
+/// 1. Dependencies (from `depends-on` label or `network_mode: container:<x>`) are updated BEFORE dependents.
+/// 2. Deterministic name ordering among ready containers.
+/// 3. Self container (`is_self == true`) is ALWAYS placed strictly LAST so BloodTower does not kill itself mid-run.
+pub fn order_containers(containers: [ContainerSummary]) -> Vec<ContainerSummary> {
+    let non_self: Vec<ContainerSummary> = []
+    let self_list: Vec<ContainerSummary> = []
+    for i in 0..containers.len() {
+        if containers[i].is_self {
+            self_list.push(containers[i].clone())
+        } else {
+            non_self.push(containers[i].clone())
+        }
+    }
+
+    // Sort non-self deterministically by normalized name first.
+    non_self.sort_by { a, b =>
+        bloodtower_core.normalize_container_name(a.name).cmp(
+            bloodtower_core.normalize_container_name(b.name),
+        )
+    }
+
+    let n = non_self.len()
+    let visited: Vec<bool> = Vec.filled(n, false)
+    let visiting: Vec<bool> = Vec.filled(n, false)
+    let ordered: Vec<ContainerSummary> = Vec.with_capacity(containers.len())
+
+    for i in 0..n {
+        if !visited[i] {
+            topo_visit(i, non_self, mut visited, mut visiting, mut ordered)
+        }
+    }
+
+    // Append self containers strictly at the end.
+    self_list.sort_by { a, b =>
+        bloodtower_core.normalize_container_name(a.name).cmp(
+            bloodtower_core.normalize_container_name(b.name),
+        )
+    }
+    for i in 0..self_list.len() {
+        ordered.push(self_list[i].clone())
+    }
+    ordered
+}
+
+priv fn topo_visit(
+    idx: u64,
+    items: [ContainerSummary],
+    mut visited: Vec<bool>,
+    mut visiting: Vec<bool>,
+    mut out: Vec<ContainerSummary>,
+) {
+    if visited[idx] || visiting[idx] {
+        return
+    }
+    visiting[idx] = true
+    let deps = container_dependencies(items[idx])
+    for d in 0..deps.len() {
+        let dep_ref = deps[d]
+        for j in 0..items.len() {
+            if j == idx { continue }
+            let cand_name = bloodtower_core.normalize_container_name(items[j].name)
+            let cand_short = bloodtower_core.short_id(items[j].id)
+            if cand_name == dep_ref || items[j].id == dep_ref || cand_short == dep_ref {
+                if !visited[j] && !visiting[j] {
+                    topo_visit(j, items, mut visited, mut visiting, mut out)
+                }
+            }
+        }
+    }
+    visiting[idx] = false
+    visited[idx] = true
+    out.push(items[idx].clone())
+}
+
+priv fn skip_policy(
+    reason: str,
+    stop_signal: Option<str>,
+    no_pull: bool,
+    no_restart: bool,
+) -> ContainerPolicy {
+    ContainerPolicy {
+        decision: FilterDecision.Skip { reason: reason.clone() },
+        stop_signal: stop_signal.clone(),
+        no_pull,
+        no_restart,
+    }
+}
+
+priv fn lookup_nonempty(env: Map<str, str>, key: str) -> Option<str> {
+    if env.get_view(key) is .Some(v) {
+        let trimmed = v.to_owned().trim()
+        if !trimmed.is_empty() {
+            return .Some(trimmed)
+        }
+    }
+    .None
+}
+
+priv fn lookup_pair(env: Map<str, str>, primary: str, fallback: str) -> Option<str> {
+    if lookup_nonempty(env, primary) is .Some(v) {
+        return .Some(v)
+    }
+    lookup_nonempty(env, fallback)
+}
+
+priv fn lookup_bool_pair(env: Map<str, str>, primary: str, fallback: str) -> Option<bool> {
+    if lookup_nonempty(env, primary) is .Some(v) {
+        return bloodtower_core.parse_bool_str(v)
+    }
+    if lookup_nonempty(env, fallback) is .Some(v) {
+        return bloodtower_core.parse_bool_str(v)
+    }
+    .None
+}
+
+priv fn parse_u64_str(s: str) -> Option<u64> {
+    try {
+        .Some(std.num.parse_u64(s.trim())?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+}
+
+priv fn parse_u16_str(s: str) -> Option<u16> {
+    let .Some(v) = parse_u64_str(s) else { return .None }
+    if v == 0 || v > 65535 { return .None }
+    .Some(v.to_u16())
+}
+
+priv fn split_csv_or_spaces(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let normalized = raw.replace(",", " ")
+    let parts = normalized.split(" ")
+    for i in 0..parts.len() {
+        let item = parts[i].trim()
+        if !item.is_empty() {
+            out.push(item)
+        }
+    }
+    out
+}

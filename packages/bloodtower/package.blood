@@ -1,0 +1,11 @@
+Package {
+    name: "bloodtower"
+    version: "0.1.0"
+    entry: "bloodtower.main"
+    deps: [
+        Dep { name: "bloodtower_core" }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+    ]
+}

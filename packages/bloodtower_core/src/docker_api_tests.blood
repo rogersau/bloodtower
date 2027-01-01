@@ -1,0 +1,128 @@
+namespace bloodtower_core.docker_api
+
+test "http request framing and chunked response decoding" {
+    let req_bytes = build_http_request("POST", "/containers/create?name=duckdns", "{\"Image\":\"alpine\"}")
+    let req_str = std.text.from_utf8_slice(req_bytes)?
+    assert req_str.starts_with("POST /containers/create?name=duckdns HTTP/1.1\r\n")
+    assert req_str.contains("Content-Length: 18\r\n")
+    assert req_str.contains("Connection: close\r\n")
+
+    let chunked_raw = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"
+    let resp = parse_http_response(std.bytes.of_str(chunked_raw))?
+    assert resp.status == 200u16
+    assert resp.body == "hello world"
+}
+
+test "image reference parsing handles registries, ports, tags, and digests" {
+    let r1 = parse_image_ref("lscr.io/linuxserver/duckdns")
+    assert r1.from_image == "lscr.io/linuxserver/duckdns"
+    assert r1.tag == "latest"
+    assert r1.digest == .None
+
+    let r2 = parse_image_ref("localhost:5000/myorg/app:v2.1")
+    assert r2.from_image == "localhost:5000/myorg/app"
+    assert r2.tag == "v2.1"
+
+    let r3 = parse_image_ref("localhost:5000/myorg/app")
+    assert r3.from_image == "localhost:5000/myorg/app"
+    assert r3.tag == "latest"
+
+    let r4 = parse_image_ref("ghcr.io/org/svc@sha256:deadbeef")
+    assert r4.from_image == "ghcr.io/org/svc"
+    assert r4.digest == .Some("sha256:deadbeef")
+}
+
+test "build_recreate_payload preserves mounts, env, ports, gpu devices, labels, and networks" {
+    let inspect = """
+{
+  "Id": "11223344556677889900aabbccddeeff",
+  "Name": "/jellyfin",
+  "Image": "sha256:olddigest111",
+  "State": { "Status": "running", "Running": true, "Health": { "Status": "healthy" } },
+  "Config": {
+    "Hostname": "112233445566",
+    "Env": ["TZ=Australia/Sydney", "NVIDIA_VISIBLE_DEVICES=all"],
+    "Image": "lscr.io/linuxserver/jellyfin",
+    "ExposedPorts": { "8096/tcp": {} },
+    "Labels": { "com.centurylinklabs.watchtower.enable": "true" },
+    "StopSignal": "SIGTERM"
+  },
+  "HostConfig": {
+    "Binds": ["/home/james/docker/jellyfin/config:/config"],
+    "Mounts": [{"Type":"tmpfs","Target":"/tmp/cache"}],
+    "PortBindings": { "8096/tcp": [{"HostIp":"192.168.88.7","HostPort":"8096"}] },
+    "RestartPolicy": { "Name": "unless-stopped", "MaximumRetryCount": 0 },
+    "NetworkMode": "compose_default",
+    "Memory": 4294967296,
+    "Devices": [{"PathOnHost":"/dev/dri","PathInContainer":"/dev/dri","CgroupPermissions":"rwm"}],
+    "DeviceRequests": [{"Driver":"nvidia","Count":-1,"Capabilities":[["gpu"]]}]
+  },
+  "NetworkSettings": {
+    "Networks": {
+      "compose_default": {
+        "IPAMConfig": null,
+        "Aliases": ["jellyfin", "112233445566"],
+        "EndpointID": "ep-volatile-123",
+        "IPAddress": "172.18.0.5"
+      },
+      "media_net": {
+        "Aliases": ["jf-media", "112233445566"],
+        "EndpointID": "ep-volatile-456"
+      }
+    }
+  }
+}
+"""
+    let info = parse_container_inspect(inspect)?
+    assert info.name == "jellyfin"
+    assert info.running
+    assert info.health_status == .Some("healthy")
+
+    let payload = build_recreate_payload(inspect, "lscr.io/linuxserver/jellyfin:latest")?
+    // Verify valid JSON + preserved fields.
+    assert payload.contains("\"Image\":\"lscr.io/linuxserver/jellyfin:latest\"")
+    assert !payload.contains("\"Hostname\":\"112233445566\"")
+    assert payload.contains("NVIDIA_VISIBLE_DEVICES=all")
+    assert payload.contains("\"8096/tcp\"")
+    assert payload.contains("unless-stopped")
+    assert payload.contains("\"Driver\":\"nvidia\"")
+    assert payload.contains("/dev/dri")
+    assert payload.contains("/tmp/cache")
+    assert payload.contains("\"compose_default\"")
+    assert payload.contains("\"jellyfin\"")
+    // Stale short container ID alias and volatile EndpointID stripped.
+    assert !payload.contains("ep-volatile-123")
+    assert !payload.contains("\"112233445566\"")
+
+    // Secondary network extracted for POST /networks/{net}/connect.
+    let extras = extract_extra_networks(inspect)?
+    assert extras.len() == 1
+    assert extras[0].network == "media_net"
+    assert extras[0].endpoint_json.contains("jf-media")
+    assert !extras[0].endpoint_json.contains("112233445566")
+}
+
+test "build_recreate_payload skips NetworkingConfig for host and container network modes" {
+    let inspect = """
+{
+  "Id": "abcdef0123456789",
+  "Name": "/homeassistant",
+  "Image": "sha256:old",
+  "State": { "Status": "running", "Running": true },
+  "Config": { "Hostname": "my-custom-host", "Image": "ghcr.io/home-assistant/home-assistant:stable" },
+  "HostConfig": { "NetworkMode": "host", "CapAdd": ["NET_ADMIN", "NET_RAW"] },
+  "NetworkSettings": { "Networks": { "host": { "EndpointID": "ep1" } } }
+}
+"""
+    let payload = build_recreate_payload(inspect, "ghcr.io/home-assistant/home-assistant:stable")?
+    let p_cur = std.json.Cursor.new(std.bytes.of_str(payload))
+    assert p_cur.str_or("Hostname", "")? == "my-custom-host"
+    assert p_cur.str_or("Image", "")? == "ghcr.io/home-assistant/home-assistant:stable"
+    let .Some(hc_cur) = p_cur.opt_field("HostConfig")? else {
+        assert false
+        return
+    }
+    assert hc_cur.str_or("NetworkMode", "")? == "host"
+    assert payload.contains("NET_ADMIN")
+    assert p_cur.opt_field("NetworkingConfig")?.is_none()
+}

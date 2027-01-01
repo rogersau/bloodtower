@@ -1,0 +1,382 @@
+namespace bloodtower_core.updater
+
+test "unchanged digest skips with zero container mutations" {
+    let plan = UpdatePlan {
+        container_id: "old-111122223333",
+        container_name: "/duckdns",
+        image_ref: "lscr.io/linuxserver/duckdns",
+        old_image_id: "sha256:same",
+    }
+    let m = UpdateMachine.new(move plan)
+    assert m.step(UpdateEvent.Start) == UpdateEffect.PullImage { image_ref: "lscr.io/linuxserver/duckdns" }
+    assert m.step(UpdateEvent.PullOk) == UpdateEffect.InspectPulledImage { image_ref: "lscr.io/linuxserver/duckdns" }
+    let eff = m.step(UpdateEvent.ImageInspected { image_id: "sha256:same", repo_digests: [] })
+    assert eff == UpdateEffect.Finish { outcome: UpdateOutcome.SkippedUnchanged }
+    assert m.invariants_hold()
+    assert !m.old_stopped && !m.old_renamed && !m.new_created && !m.old_removed && !m.old_image_removed
+}
+
+test "happy path updates container, verifies healthy, removes old, cleans old image" {
+    let plan = UpdatePlan {
+        container_id: "old-111122223333",
+        container_name: "/duckdns",
+        image_ref: "lscr.io/linuxserver/duckdns",
+        old_image_id: "sha256:old",
+        cleanup: true,
+    }
+    let m = UpdateMachine.new(move plan)
+    let _ = m.step(UpdateEvent.Start)
+    let _ = m.step(UpdateEvent.PullOk)
+    let e_stop = m.step(UpdateEvent.ImageInspected { image_id: "sha256:new", repo_digests: [] })
+    assert e_stop is UpdateEffect.StopOld { .. }
+    let e_ren = m.step(UpdateEvent.StopOk)
+    assert e_ren is UpdateEffect.RenameOldToBackup { .. }
+    let e_cre = m.step(UpdateEvent.RenameOk)
+    assert e_cre == UpdateEffect.CreateNew { name: "duckdns", image_ref: "lscr.io/linuxserver/duckdns" }
+    let e_st = m.step(UpdateEvent.CreateOk { new_id: "new-999" })
+    assert e_st == UpdateEffect.StartNew { id: "new-999" }
+    let e_ver = m.step(UpdateEvent.StartOk)
+    assert e_ver == UpdateEffect.VerifyNew { id: "new-999", timeout_secs: 30 }
+    let e_rm = m.step(UpdateEvent.VerifyHealthy)
+    assert e_rm == UpdateEffect.RemoveOld { id: "old-111122223333" }
+    let e_img = m.step(UpdateEvent.RemoveOldOk)
+    assert e_img == UpdateEffect.RemoveOldImage { image_id: "sha256:old" }
+    let e_fin = m.step(UpdateEvent.RemoveImageOk)
+    assert e_fin == UpdateEffect.Finish { outcome: UpdateOutcome.Updated { cleaned_old_image: true } }
+    assert m.invariants_hold()
+}
+
+test "unhealthy new container triggers automatic full rollback to old container" {
+    let plan = UpdatePlan {
+        container_id: "old-aaaa",
+        container_name: "/jellyfin",
+        image_ref: "lscr.io/linuxserver/jellyfin",
+        old_image_id: "sha256:old",
+        cleanup: true,
+    }
+    let m = UpdateMachine.new(move plan)
+    let _ = m.step(UpdateEvent.Start)
+    let _ = m.step(UpdateEvent.PullOk)
+    let _ = m.step(UpdateEvent.ImageInspected { image_id: "sha256:badnew", repo_digests: [] })
+    let _ = m.step(UpdateEvent.StopOk)
+    let _ = m.step(UpdateEvent.RenameOk)
+    let _ = m.step(UpdateEvent.CreateOk { new_id: "new-bad" })
+    let _ = m.step(UpdateEvent.StartOk)
+
+    let e_rb1 = m.step(UpdateEvent.VerifyUnhealthy { reason: "healthcheck unhealthy" })
+    assert e_rb1 == UpdateEffect.RollbackRemoveNew { id: "new-bad" }
+    let e_rb2 = m.step(UpdateEvent.RollbackRemoveNewDone)
+    assert e_rb2 == UpdateEffect.RollbackRenameOld { id: "old-aaaa", original_name: "jellyfin" }
+    let e_rb3 = m.step(UpdateEvent.RollbackRenameOldOk)
+    assert e_rb3 == UpdateEffect.RollbackStartOld { id: "old-aaaa" }
+    let e_fin = m.step(UpdateEvent.RollbackStartOldOk)
+    assert e_fin is UpdateEffect.Finish { outcome: UpdateOutcome.RolledBack { .. } }
+    assert !m.old_removed
+    assert !m.old_image_removed
+    assert !m.old_stopped
+    assert !m.old_renamed
+    assert m.invariants_hold()
+}
+
+test "monitor-only dry run reports update available without mutating" {
+    let plan = UpdatePlan {
+        container_id: "old-bbbb",
+        container_name: "/sonarr",
+        image_ref: "lscr.io/linuxserver/sonarr:latest",
+        old_image_id: "sha256:old",
+        monitor_only: true,
+    }
+    let m = UpdateMachine.new(move plan)
+    let _ = m.step(UpdateEvent.Start)
+    let _ = m.step(UpdateEvent.PullOk)
+    let fin = m.step(UpdateEvent.ImageInspected { image_id: "sha256:new", repo_digests: [] })
+    assert fin == UpdateEffect.Finish { outcome: UpdateOutcome.DryRunUpdateAvailable }
+    assert m.invariants_hold()
+}
+
+// ---------------------------------------------------------------------------
+// Exhaustive state-space model checking via `pkg/verify` (`verify.Model`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show)
+priv struct ModelState {
+    phase: UpdatePhase,
+    was_running: bool,
+    monitor_only: bool,
+    cleanup: bool,
+    revive_stopped: bool,
+    old_stopped: bool,
+    old_renamed: bool,
+    new_created: bool,
+    new_started: bool,
+    new_verified: bool,
+    old_removed: bool,
+    old_image_removed: bool,
+    rolled_back: bool,
+    skipped: bool,
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum ModelAct {
+    Start,
+    PullOk,
+    PullErr,
+    DigestSame,
+    DigestChanged,
+    InspectErr,
+    StopOk,
+    StopErr,
+    RenameOk,
+    RenameErr,
+    CreateOk,
+    CreateErr,
+    StartOk,
+    StartErr,
+    VerifyOk,
+    VerifyFail,
+    RemoveOldOk,
+    RemoveOldErr,
+    RemoveImgOk,
+    RemoveImgErr,
+    RbRemoveNew,
+    RbRenameOk,
+    RbRenameErr,
+    RbStartOk,
+    RbStartErr,
+}
+
+@derive(Copy)
+priv struct UpdaterVerifyModel {}
+
+priv fn state_to_machine(s: ModelState) -> UpdateMachine {
+    let plan = UpdatePlan {
+        container_id: "old-id",
+        container_name: "svc",
+        image_ref: "img:latest",
+        old_image_id: "sha256:old",
+        was_running: s.was_running,
+        monitor_only: s.monitor_only,
+        cleanup: s.cleanup,
+        revive_stopped: s.revive_stopped,
+    }
+    let m = UpdateMachine.new(move plan)
+    m.phase = s.phase
+    m.new_image_id = if s.phase == UpdatePhase.Idle || s.phase == UpdatePhase.PullingImage || s.phase == UpdatePhase.InspectingPulledImage {
+        ""
+    } else {
+        "sha256:new"
+    }
+    m.new_container_id = if s.new_created { "new-id" } else { "" }
+    m.old_stopped = s.old_stopped
+    m.old_renamed = s.old_renamed
+    m.new_created = s.new_created
+    m.new_started = s.new_started
+    m.new_verified = s.new_verified
+    m.old_removed = s.old_removed
+    m.old_image_removed = s.old_image_removed
+    m.rollback_reason = if s.rolled_back { "err" } else { "" }
+    m
+}
+
+priv fn machine_to_state(m: UpdateMachine) -> ModelState {
+    let is_rb = m.outcome is .Some(UpdateOutcome.RolledBack { .. })
+    let is_sk = m.outcome is .Some(UpdateOutcome.SkippedUnchanged)
+    ModelState {
+        phase: m.phase,
+        was_running: m.plan.was_running,
+        monitor_only: m.plan.monitor_only,
+        cleanup: m.plan.cleanup,
+        revive_stopped: m.plan.revive_stopped,
+        old_stopped: m.old_stopped,
+        old_renamed: m.old_renamed,
+        new_created: m.new_created,
+        new_started: m.new_started,
+        new_verified: m.new_verified,
+        old_removed: m.old_removed,
+        old_image_removed: m.old_image_removed,
+        rolled_back: is_rb,
+        skipped: is_sk,
+    }
+}
+
+impl verify.Model<ModelState, ModelAct> for UpdaterVerifyModel {
+    fn init(_m: UpdaterVerifyModel, mut out: Vec<ModelState>) {
+        // Explore all 16 boolean combinations of (was_running, monitor_only, cleanup, revive_stopped).
+        for wr in 0..2 {
+            for mo in 0..2 {
+                for cl in 0..2 {
+                    for rv in 0..2 {
+                        out.push(ModelState {
+                            phase: UpdatePhase.Idle,
+                            was_running: wr == 1,
+                            monitor_only: mo == 1,
+                            cleanup: cl == 1,
+                            revive_stopped: rv == 1,
+                            old_stopped: false,
+                            old_renamed: false,
+                            new_created: false,
+                            new_started: false,
+                            new_verified: false,
+                            old_removed: false,
+                            old_image_removed: false,
+                            rolled_back: false,
+                            skipped: false,
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    fn actions(_m: UpdaterVerifyModel, s: ModelState, mut out: Vec<ModelAct>) {
+        match s.phase {
+            UpdatePhase.Idle => out.push(ModelAct.Start),
+            UpdatePhase.PullingImage => {
+                out.push(ModelAct.PullOk)
+                out.push(ModelAct.PullErr)
+            }
+            UpdatePhase.InspectingPulledImage => {
+                out.push(ModelAct.DigestSame)
+                out.push(ModelAct.DigestChanged)
+                out.push(ModelAct.InspectErr)
+            }
+            UpdatePhase.StoppingOld => {
+                out.push(ModelAct.StopOk)
+                out.push(ModelAct.StopErr)
+            }
+            UpdatePhase.RenamingOld => {
+                out.push(ModelAct.RenameOk)
+                out.push(ModelAct.RenameErr)
+            }
+            UpdatePhase.CreatingNew => {
+                out.push(ModelAct.CreateOk)
+                out.push(ModelAct.CreateErr)
+            }
+            UpdatePhase.StartingNew => {
+                out.push(ModelAct.StartOk)
+                out.push(ModelAct.StartErr)
+            }
+            UpdatePhase.VerifyingNew => {
+                out.push(ModelAct.VerifyOk)
+                out.push(ModelAct.VerifyFail)
+            }
+            UpdatePhase.RemovingOld => {
+                out.push(ModelAct.RemoveOldOk)
+                out.push(ModelAct.RemoveOldErr)
+            }
+            UpdatePhase.CleaningOldImage => {
+                out.push(ModelAct.RemoveImgOk)
+                out.push(ModelAct.RemoveImgErr)
+            }
+            UpdatePhase.RollingBackRemoveNew => out.push(ModelAct.RbRemoveNew),
+            UpdatePhase.RollingBackRenameOld => {
+                out.push(ModelAct.RbRenameOk)
+                out.push(ModelAct.RbRenameErr)
+            }
+            UpdatePhase.RollingBackStartOld => {
+                out.push(ModelAct.RbStartOk)
+                out.push(ModelAct.RbStartErr)
+            }
+            UpdatePhase.Finished => (),
+        }
+    }
+
+    fn step(_m: UpdaterVerifyModel, s: ModelState, a: ModelAct) -> Option<ModelState> {
+        let mach = state_to_machine(s)
+        let ev = match a {
+            ModelAct.Start => UpdateEvent.Start,
+            ModelAct.PullOk => UpdateEvent.PullOk,
+            ModelAct.PullErr => UpdateEvent.PullErr { reason: "pull fail" },
+            ModelAct.DigestSame => UpdateEvent.ImageInspected { image_id: "sha256:old", repo_digests: [] },
+            ModelAct.DigestChanged => UpdateEvent.ImageInspected { image_id: "sha256:new", repo_digests: [] },
+            ModelAct.InspectErr => UpdateEvent.ImageInspectErr { reason: "inspect fail" },
+            ModelAct.StopOk => UpdateEvent.StopOk,
+            ModelAct.StopErr => UpdateEvent.StopErr { reason: "stop fail" },
+            ModelAct.RenameOk => UpdateEvent.RenameOk,
+            ModelAct.RenameErr => UpdateEvent.RenameErr { reason: "rename fail" },
+            ModelAct.CreateOk => UpdateEvent.CreateOk { new_id: "new-id" },
+            ModelAct.CreateErr => UpdateEvent.CreateErr { reason: "create fail" },
+            ModelAct.StartOk => UpdateEvent.StartOk,
+            ModelAct.StartErr => UpdateEvent.StartErr { reason: "start fail" },
+            ModelAct.VerifyOk => UpdateEvent.VerifyHealthy,
+            ModelAct.VerifyFail => UpdateEvent.VerifyUnhealthy { reason: "unhealthy" },
+            ModelAct.RemoveOldOk => UpdateEvent.RemoveOldOk,
+            ModelAct.RemoveOldErr => UpdateEvent.RemoveOldErr { reason: "rm old fail" },
+            ModelAct.RemoveImgOk => UpdateEvent.RemoveImageOk,
+            ModelAct.RemoveImgErr => UpdateEvent.RemoveImageErr { reason: "rm img fail" },
+            ModelAct.RbRemoveNew => UpdateEvent.RollbackRemoveNewDone,
+            ModelAct.RbRenameOk => UpdateEvent.RollbackRenameOldOk,
+            ModelAct.RbRenameErr => UpdateEvent.RollbackRenameOldErr { reason: "rb rename fail" },
+            ModelAct.RbStartOk => UpdateEvent.RollbackStartOldOk,
+            ModelAct.RbStartErr => UpdateEvent.RollbackStartOldErr { reason: "rb start fail" },
+        }
+        let _ = mach.step(ev)
+        .Some(machine_to_state(mach))
+    }
+
+    fn check(_m: UpdaterVerifyModel, s: ModelState, mut broken: Vec<verify.FailureId>) {
+        let mach = state_to_machine(s)
+        if !mach.invariants_hold() {
+            broken.push(verify.FailureId.invariant("updater_safety", verify.FailureKind.Custom("invariant violated")))
+        }
+        if s.rolled_back && (s.old_removed || s.old_image_removed || s.old_renamed || s.old_stopped) {
+            broken.push(verify.FailureId.invariant("rollback_restores_old", verify.FailureKind.Custom("rollback incomplete")))
+        }
+    }
+}
+
+test "verify model: exhaustive state-space proof of update and rollback safety" {
+    let spec = verify.spec<UpdaterVerifyModel, ModelState, ModelAct>(UpdaterVerifyModel {})
+    let space = spec.explore(verify.ExploreOptions {
+        name: "bloodtower_updater_safety",
+        max_states: .Some(10000),
+    })
+    assert space.is_exhausted()
+    assert space.states_len() > 50
+}
+
+test "verify property: randomized fault injection preserves safety invariants" {
+    verify.property(verify.TrialOptions { seed: 9001, trials: 300 }) { mut t =>
+        let plan = UpdatePlan {
+            container_id: "cid-1",
+            container_name: "/app",
+            image_ref: "repo/app:latest",
+            old_image_id: "sha256:old",
+            was_running: t.bool(),
+            monitor_only: t.bool(),
+            cleanup: t.bool(),
+            revive_stopped: t.bool(),
+            no_pull: t.bool(),
+            no_restart: t.bool(),
+        }
+        let m = UpdateMachine.new(move plan)
+        let eff = m.step(UpdateEvent.Start)
+        let steps: u64 = 0
+        while !(eff is UpdateEffect.Finish { .. }) && steps < 24 {
+            steps += 1
+            if !m.invariants_hold() { return false }
+            let ev = match eff {
+                UpdateEffect.PullImage { .. } => if t.bool() { UpdateEvent.PullOk } else { UpdateEvent.PullErr { reason: "net" } },
+                UpdateEffect.InspectPulledImage { .. } => {
+                    let k = t.uint_span(0, 2)
+                    if k == 0 { UpdateEvent.ImageInspected { image_id: "sha256:old", repo_digests: [] } }
+                    else if k == 1 { UpdateEvent.ImageInspected { image_id: "sha256:new", repo_digests: [] } }
+                    else { UpdateEvent.ImageInspectErr { reason: "404" } }
+                }
+                UpdateEffect.StopOld { .. } => if t.bool() { UpdateEvent.StopOk } else { UpdateEvent.StopErr { reason: "stop" } },
+                UpdateEffect.RenameOldToBackup { .. } => if t.bool() { UpdateEvent.RenameOk } else { UpdateEvent.RenameErr { reason: "ren" } },
+                UpdateEffect.CreateNew { .. } => if t.bool() { UpdateEvent.CreateOk { new_id: "cid-2" } } else { UpdateEvent.CreateErr { reason: "cre" } },
+                UpdateEffect.StartNew { .. } => if t.bool() { UpdateEvent.StartOk } else { UpdateEvent.StartErr { reason: "start" } },
+                UpdateEffect.VerifyNew { .. } => if t.bool() { UpdateEvent.VerifyHealthy } else { UpdateEvent.VerifyUnhealthy { reason: "health" } },
+                UpdateEffect.RemoveOld { .. } => if t.bool() { UpdateEvent.RemoveOldOk } else { UpdateEvent.RemoveOldErr { reason: "rm" } },
+                UpdateEffect.RemoveOldImage { .. } => if t.bool() { UpdateEvent.RemoveImageOk } else { UpdateEvent.RemoveImageErr { reason: "rmi" } },
+                UpdateEffect.RollbackRemoveNew { .. } => UpdateEvent.RollbackRemoveNewDone,
+                UpdateEffect.RollbackRenameOld { .. } => if t.bool() { UpdateEvent.RollbackRenameOldOk } else { UpdateEvent.RollbackRenameOldErr { reason: "rbr" } },
+                UpdateEffect.RollbackStartOld { .. } => if t.bool() { UpdateEvent.RollbackStartOldOk } else { UpdateEvent.RollbackStartOldErr { reason: "rbs" } },
+                UpdateEffect.Finish { .. } => UpdateEvent.Start,
+            }
+            eff = m.step(ev)
+        }
+        (eff is UpdateEffect.Finish { .. }) && m.invariants_hold()
+    }
+}

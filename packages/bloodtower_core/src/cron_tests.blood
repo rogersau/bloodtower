@@ -1,0 +1,107 @@
+namespace bloodtower_core.cron
+
+test "watchtower 6-field 3am sydney schedule matches and advances accurately" {
+    let expr = parse_cron("0 0 3 * * *")?
+    // 2026-07-01 02:59:50 AEST (UTC+10) => 2026-06-30 16:59:50 UTC
+    // days_from_civil(2026-07-01) * 86400 + 2*3600 + 59*60 + 50 - 10*3600
+    let d_july = std.time.date(2026i32, std.time.Month(7u8), std.time.Day(1u8))?
+    let local_before = std.time.days_from_civil(d_july) * 86400 + 2 * 3600 + 59 * 60 + 50
+    let utc_before = local_before - 10 * 3600
+
+    let next_opt = expr.next_fire_after(utc_before, 10 * 3600)
+    assert next_opt is .Some(_)
+    if next_opt is .Some(next_utc) {
+        assert next_utc == utc_before + 10
+        assert expr.matches_epoch_secs(next_utc, 10 * 3600)
+        let dt = datetime_at_offset(next_utc, 10 * 3600)
+        assert dt.date.year == 2026i32
+        assert dt.date.month == 7u8
+        assert dt.date.day == 1u8
+        assert dt.time.hour == 3u8
+        assert dt.time.minute == 0u8
+        assert dt.time.second == 0u8
+    }
+
+    // In AEDT (UTC+11), 3:00 AM Sydney is 16:00 UTC the previous day.
+    let d_jan = std.time.date(2027i32, std.time.Month(1u8), std.time.Day(2u8))?
+    let utc_jan = std.time.days_from_civil(d_jan) * 86400 + 15 * 3600 // 02:00 AEDT on Jan 3
+    let next_aedt = expr.next_fire_after(utc_jan, 11 * 3600)
+    assert next_aedt == .Some(utc_jan + 3600)
+}
+
+test "5-field cron, presets, ranges, steps, and named days/months" {
+    let e5 = parse_cron("30 4 * * MON-FRI")?
+    // 2026-07-04 is Saturday -> next weekday is Monday 2026-07-06 04:30:00 UTC.
+    let d_sat = std.time.date(2026i32, std.time.Month(7u8), std.time.Day(4u8))?
+    let sat_utc = std.time.days_from_civil(d_sat) * 86400
+    let .Some(hit) = e5.next_fire_after(sat_utc, 0) else {
+        assert false
+        return
+    }
+    let dt = datetime_at_offset(hit, 0)
+    assert dt.date.day == 6u8
+    assert dt.time.hour == 4u8
+    assert dt.time.minute == 30u8
+    assert dt.time.second == 0u8
+
+    let daily = parse_cron("@daily")?
+    assert daily.seconds_mask == 1u64
+    assert daily.minutes_mask == 1u64
+    assert daily.hours_mask == 1u32
+
+    let stepped = parse_cron("*/15 * * * * *")?
+    let .Some(s1) = stepped.next_fire_after(1000, 0) else {
+        assert false
+        return
+    }
+    assert s1 == 1005
+    assert stepped.matches_epoch_secs(s1, 0)
+}
+
+test "dynamic DST offset transition fires at correct local wall time" {
+    let expr = parse_cron("0 0 3 * * *")?
+    // Simulate a DST jump at t = 1_700_000_000 from +10h to +11h.
+    let pivot: i64 = 1_700_000_000
+    let next_opt = expr.next_fire_with_offset(pivot - 3600) { utc_s =>
+        if utc_s < pivot { 10 * 3600 } else { 11 * 3600 }
+    }
+    assert next_opt is .Some(_)
+    if next_opt is .Some(t) {
+        let eff_off = if t < pivot { 10 * 3600 } else { 11 * 3600 }
+        assert t > pivot - 3600
+        assert expr.matches_epoch_secs(t, eff_off)
+    }
+}
+
+test "invalid cron expressions fail with typed errors" {
+    assert (try parse_cron("")).is_err()
+    assert (try parse_cron("0 3 * *")).is_err()
+    assert (try parse_cron("0 0 25 * * *")).is_err()
+    assert (try parse_cron("*/0 * * * *")).is_err()
+    assert (try parse_cron("@nonexistent")).is_err()
+}
+
+test "parse_tz_offset_secs handles common formats" {
+    assert parse_tz_offset_secs("UTC") == .Some(0)
+    assert parse_tz_offset_secs("AEST") == .Some(36000)
+    assert parse_tz_offset_secs("AEDT") == .Some(39600)
+    assert parse_tz_offset_secs("+10:00") == .Some(36000)
+    assert parse_tz_offset_secs("-05:30") == .Some(-19800)
+    assert parse_tz_offset_secs("UTC+11") == .Some(39600)
+}
+
+test "property: next_fire_after is strictly monotonic and always matches" {
+    verify.property(verify.TrialOptions { seed: 2027, trials: 150 }) { mut t =>
+        let sec = t.uint_span(0, 59)
+        let min = t.uint_span(0, 59)
+        let hr = t.uint_span(0, 23)
+        let expr_str = "${sec} ${min} ${hr} * * *"
+        let .Ok(expr) = (try parse_cron(expr_str)) else { return false }
+        let base_epoch = 1_700_000_000 + t.uint_span(0, 86400 * 60).to_i64()
+        let off_hours = t.uint_span(0, 24).to_i64() - 12
+        let offset_secs = off_hours * 3600
+        let .Some(next_ts) = expr.next_fire_after(base_epoch, offset_secs) else { return false }
+        let delta = next_ts - base_epoch
+        next_ts > base_epoch && delta <= 86400 && expr.matches_epoch_secs(next_ts, offset_secs)
+    }
+}

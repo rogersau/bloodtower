@@ -1,0 +1,191 @@
+namespace bloodtower_core.config
+
+test "homelab watchtower env parsing stays drop-in compatible" {
+    let env: Map<str, str> = Map.new()
+    env.insert("TZ", "Australia/Sydney")
+    env.insert("WATCHTOWER_SCHEDULE", "0 0 3 * * *")
+    env.insert("WATCHTOWER_LABEL_ENABLE", "true")
+    env.insert("WATCHTOWER_CLEANUP", "true")
+    env.insert("WATCHTOWER_INCLUDE_STOPPED", "false")
+    env.insert("WATCHTOWER_REVIVE_STOPPED", "false")
+    env.insert("WATCHTOWER_TIMEOUT", "15s")
+    env.insert("DOCKER_HOST", "unix:///var/run/docker.sock")
+
+    let cfg = config_from_env(env)
+    assert cfg.tz == "Australia/Sydney"
+    assert cfg.schedule == .Some("0 0 3 * * *")
+    assert cfg.label_enable
+    assert cfg.cleanup
+    assert !cfg.include_stopped
+    assert !cfg.revive_stopped
+    assert cfg.stop_timeout_secs == 15
+    assert cfg.socket_path == "/var/run/docker.sock"
+    assert cfg.port == 8080u16
+}
+
+test "bloodtower env overrides watchtower env" {
+    let env: Map<str, str> = Map.new()
+    env.insert("WATCHTOWER_CLEANUP", "false")
+    env.insert("BLOODTOWER_CLEANUP", "true")
+    env.insert("BLOODTOWER_PORT", "9099")
+    env.insert("BLOODTOWER_DB", "/tmp/bt.db")
+    env.insert("BLOODTOWER_SOCKET", "/tmp/mock.sock")
+    env.insert("BLOODTOWER_WEBHOOK_URL", "https://example.invalid/hook")
+
+    let cfg = config_from_env(env)
+    assert cfg.cleanup
+    assert cfg.port == 9099u16
+    assert cfg.db_path == "/tmp/bt.db"
+    assert cfg.socket_path == "/tmp/mock.sock"
+    assert cfg.webhook_url == .Some("https://example.invalid/hook")
+}
+
+test "label-enable filtering supports watchtower and bloodtower labels with precedence" {
+    let cfg = TowerConfig {
+        label_enable: true,
+        include_stopped: false,
+    }
+
+    // Opted in via classic Watchtower label (like homelab duckdns).
+    let l1: Map<str, str> = Map.new()
+    l1.insert(bloodtower_core.LABEL_WT_ENABLE.clone(), "true")
+    let c1 = ContainerSummary {
+        id: "aaaa11112222",
+        name: "/duckdns",
+        image: "lscr.io/linuxserver/duckdns",
+        image_id: "sha256:111",
+        state: "running",
+        labels: l1,
+    }
+    assert evaluate_container(cfg, c1).decision == FilterDecision.Update
+
+    // Unlabeled container is skipped when label_enable=true.
+    let c2 = ContainerSummary {
+        id: "bbbb11112222",
+        name: "/jellyfin",
+        image: "lscr.io/linuxserver/jellyfin",
+        image_id: "sha256:222",
+        state: "running",
+    }
+    assert evaluate_container(cfg, c2).decision is FilterDecision.Skip { .. }
+
+    // BloodTower label takes precedence over Watchtower label.
+    let l3: Map<str, str> = Map.new()
+    l3.insert(bloodtower_core.LABEL_WT_ENABLE.clone(), "true")
+    l3.insert(bloodtower_core.LABEL_BT_ENABLE.clone(), "false")
+    let c3 = ContainerSummary {
+        id: "cccc11112222",
+        name: "/frigate",
+        image: "ghcr.io/blakeblackshear/frigate:stable-tensorrt",
+        image_id: "sha256:333",
+        state: "running",
+        labels: l3,
+    }
+    assert evaluate_container(cfg, c3).decision is FilterDecision.Skip { .. }
+
+    // Monitor-only via BloodTower label.
+    let l4: Map<str, str> = Map.new()
+    l4.insert(bloodtower_core.LABEL_BT_ENABLE.clone(), "true")
+    l4.insert(bloodtower_core.LABEL_BT_MONITOR_ONLY.clone(), "true")
+    let c4 = ContainerSummary {
+        id: "dddd11112222",
+        name: "/sonarr",
+        image: "lscr.io/linuxserver/sonarr:latest",
+        image_id: "sha256:444",
+        state: "running",
+        labels: l4,
+    }
+    assert evaluate_container(cfg, c4).decision == FilterDecision.MonitorOnly
+
+    // Stopped container excluded when include_stopped=false, included when true.
+    let l5: Map<str, str> = Map.new()
+    l5.insert(bloodtower_core.LABEL_WT_ENABLE.clone(), "true")
+    let c5 = ContainerSummary {
+        id: "eeee11112222",
+        name: "/stopped-svc",
+        image: "alpine:latest",
+        image_id: "sha256:555",
+        state: "exited",
+        labels: l5,
+    }
+    assert evaluate_container(cfg, c5).decision is FilterDecision.Skip { .. }
+    let cfg_inc = TowerConfig { include_stopped: true, ..cfg }
+    assert evaluate_container(cfg_inc, c5).decision == FilterDecision.Update
+}
+
+test "dependency and self-update ordering puts deps first and self strictly last" {
+    let l_trans: Map<str, str> = Map.new()
+    l_trans.insert(bloodtower_core.LABEL_WT_DEPENDS_ON.clone(), "bloodvpn")
+    let transmission = ContainerSummary {
+        id: "t1",
+        name: "/transmission",
+        image: "bitblood:local",
+        image_id: "sha256:t",
+        state: "running",
+        labels: l_trans,
+        network_mode: "container:bloodvpn",
+    }
+    let bloodvpn = ContainerSummary {
+        id: "v1",
+        name: "/bloodvpn",
+        image: "bloodvpn:local",
+        image_id: "sha256:v",
+        state: "running",
+    }
+    let self_ct = ContainerSummary {
+        id: "s1",
+        name: "/a-bloodtower",
+        image: "bloodtower:local",
+        image_id: "sha256:s",
+        state: "running",
+        is_self: true,
+    }
+    let duckdns = ContainerSummary {
+        id: "d1",
+        name: "/duckdns",
+        image: "lscr.io/linuxserver/duckdns",
+        image_id: "sha256:d",
+        state: "running",
+    }
+
+    let ordered = order_containers([self_ct, transmission, duckdns, bloodvpn])
+    assert ordered.len() == 4
+    // Self is strictly last despite lexicographically starting with 'a-'.
+    assert ordered[3].is_self
+    assert ordered[3].name == "/a-bloodtower"
+
+    // bloodvpn MUST come before transmission.
+    let vpn_idx: u64 = 99
+    let tr_idx: u64 = 99
+    for i in 0..ordered.len() {
+        if ordered[i].name == "/bloodvpn" { vpn_idx = i }
+        if ordered[i].name == "/transmission" { tr_idx = i }
+    }
+    assert vpn_idx < tr_idx
+}
+
+test "property: order_containers preserves length and always places self last" {
+    verify.property(verify.TrialOptions { seed: 42, trials: 120 }) { mut t =>
+        let n = t.uint_span(1, 8)
+        let self_idx = t.uint_span(0, n - 1)
+        let items: Vec<ContainerSummary> = []
+        for i in 0..n {
+            let labels: Map<str, str> = Map.new()
+            if i > 0 && t.bool() {
+                let dep_i = t.uint_span(0, i - 1)
+                labels.insert(bloodtower_core.LABEL_BT_DEPENDS_ON.clone(), "svc-${dep_i}")
+            }
+            items.push(ContainerSummary {
+                id: "id-${i}",
+                name: "/svc-${i}",
+                image: "img:latest",
+                image_id: "sha256:${i}",
+                state: "running",
+                labels,
+                is_self: i == self_idx,
+            })
+        }
+        let ordered = order_containers(items)
+        ordered.len() == n && ordered[n - 1].is_self
+    }
+}

@@ -1,0 +1,8 @@
+.git
+out
+target
+*.db
+*.db-wal
+*.db-shm
+.blood-cache
+shadow-data

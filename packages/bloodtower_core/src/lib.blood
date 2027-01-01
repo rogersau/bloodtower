@@ -1,0 +1,91 @@
+namespace bloodtower_core
+
+pub const VERSION: str = "0.1.0"
+
+// Watchtower-compatible label keys.
+pub const LABEL_WT_ENABLE: str = "com.centurylinklabs.watchtower.enable"
+pub const LABEL_WT_MONITOR_ONLY: str = "com.centurylinklabs.watchtower.monitor-only"
+pub const LABEL_WT_DEPENDS_ON: str = "com.centurylinklabs.watchtower.depends-on"
+pub const LABEL_WT_SCOPE: str = "com.centurylinklabs.watchtower.scope"
+pub const LABEL_WT_STOP_SIGNAL: str = "com.centurylinklabs.watchtower.stop-signal"
+pub const LABEL_WT_NO_PULL: str = "com.centurylinklabs.watchtower.no-pull"
+pub const LABEL_WT_NO_RESTART: str = "com.centurylinklabs.watchtower.no-restart"
+
+// First-party BloodTower label keys (take precedence over Watchtower labels when both exist).
+pub const LABEL_BT_ENABLE: str = "com.bloodtower.enable"
+pub const LABEL_BT_MONITOR_ONLY: str = "com.bloodtower.monitor-only"
+pub const LABEL_BT_DEPENDS_ON: str = "com.bloodtower.depends-on"
+pub const LABEL_BT_SCOPE: str = "com.bloodtower.scope"
+pub const LABEL_BT_STOP_SIGNAL: str = "com.bloodtower.stop-signal"
+pub const LABEL_BT_NO_PULL: str = "com.bloodtower.no-pull"
+pub const LABEL_BT_NO_RESTART: str = "com.bloodtower.no-restart"
+
+/// Parse common truthy/falsy string values used in Docker labels and env vars.
+pub fn parse_bool_str(raw: str) -> Option<bool> {
+    let trimmed = raw.trim()
+    let lower = std.text.ascii_lower_str(trimmed)
+    if lower == "true" || lower == "1" || lower == "yes" || lower == "on" {
+        return .Some(true)
+    }
+    if lower == "false" || lower == "0" || lower == "no" || lower == "off" {
+        return .Some(false)
+    }
+    .None
+}
+
+/// Escape a UTF-8 string for safe inclusion inside JSON double quotes.
+pub fn json_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8)
+    let raw = std.bytes.of_str(s)
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b < 0x20u8 {
+            out.push_str("\\u00")
+            out.push_byte(hex_digit(b >> 4u8))
+            out.push_byte(hex_digit(b & 0x0fu8))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Strip a single leading `/` from Docker container names (`/duckdns` -> `duckdns`).
+pub fn normalize_container_name(raw: str) -> str {
+    if raw.starts_with("/") {
+        let tail: view str = raw[1..]
+        return tail.to_owned()
+    }
+    raw.clone()
+}
+
+/// Return the first 12 characters of a container or image ID (or the whole string if shorter).
+pub fn short_id(id: str) -> str {
+    let trimmed = if id.starts_with("sha256:") {
+        let tail: view str = id[7..]
+        tail.to_owned()
+    } else {
+        id.clone()
+    }
+    if trimmed.len() <= 12 {
+        return trimmed
+    }
+    let idx = trimmed.floor_char_boundary(12)
+    let prefix: view str = trimmed[..idx]
+    prefix.to_owned()
+}
+
+priv fn hex_digit(nibble: u8) -> u8 {
+    let v = nibble & 0x0fu8
+    if v < 10u8 { '0' + v } else { 'a' + (v - 10u8) }
+}

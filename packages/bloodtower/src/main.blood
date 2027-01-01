@@ -1,0 +1,323 @@
+namespace bloodtower
+
+@derive(Eq, Show)
+pub enum CliError {
+    InvalidArgument { msg: str },
+}
+
+@derive(Eq, Show)
+pub struct CliArgs {
+    pub show_help: bool = false,
+    pub show_version: bool = false,
+    pub run_once: bool = false,
+    pub dry_run: bool = false,
+    pub socket_path: Option<str> = .None,
+    pub bind_addr: Option<str> = .None,
+    pub port: Option<u16> = .None,
+    pub db_path: Option<str> = .None,
+    pub schedule: Option<str> = .None,
+    pub interval_secs: Option<u64> = .None,
+    pub label_enable: Option<bool> = .None,
+    pub cleanup: Option<bool> = .None,
+    pub include_stopped: Option<bool> = .None,
+    pub revive_stopped: Option<bool> = .None,
+    pub webhook_url: Option<str> = .None,
+    pub targets: Vec<str> = [],
+}
+
+/// Parse CLI flags (excluding argv[0], matching `std.os.args()`).
+pub fn parse_cli_args(args: [str]) -> CliArgs fails { CliError } {
+    let out = CliArgs {}
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "-h" || arg == "--help" {
+            out.show_help = true
+            return out
+        }
+        if arg == "-V" || arg == "--version" {
+            out.show_version = true
+            return out
+        }
+        if arg == "--run-once" || arg == "-R" {
+            out.run_once = true
+            i += 1
+            continue
+        }
+        if arg == "--dry-run" || arg == "--monitor-only" {
+            out.dry_run = true
+            i += 1
+            continue
+        }
+        if arg == "--label-enable" {
+            out.label_enable = .Some(true)
+            i += 1
+            continue
+        }
+        if arg == "--cleanup" || arg == "-c" {
+            out.cleanup = .Some(true)
+            i += 1
+            continue
+        }
+        if arg == "--include-stopped" || arg == "-S" {
+            out.include_stopped = .Some(true)
+            i += 1
+            continue
+        }
+        if arg == "--revive-stopped" {
+            out.revive_stopped = .Some(true)
+            i += 1
+            continue
+        }
+        if arg == "--socket" || arg == "-H" {
+            let v = next_val(args, i, arg)?
+            out.socket_path = .Some(bloodtower_core.config.parse_docker_host_socket(v))
+            i += 2
+            continue
+        }
+        if arg == "--bind" {
+            let v = next_val(args, i, arg)?
+            out.bind_addr = .Some(v)
+            i += 2
+            continue
+        }
+        if arg == "--port" {
+            let v = next_val(args, i, arg)?
+            out.port = .Some(parse_port(v, arg)?)
+            i += 2
+            continue
+        }
+        if arg == "--db" {
+            let v = next_val(args, i, arg)?
+            out.db_path = .Some(v)
+            i += 2
+            continue
+        }
+        if arg == "--schedule" || arg == "-s" {
+            let v = next_val(args, i, arg)?
+            out.schedule = .Some(v)
+            i += 2
+            continue
+        }
+        if arg == "--interval" || arg == "-i" {
+            let v = next_val(args, i, arg)?
+            let .Some(secs) = bloodtower_core.config.parse_duration_secs(v) else {
+                fail CliError.InvalidArgument { msg: "invalid duration '${v}' for ${arg}" }
+            }
+            if secs == 0 {
+                fail CliError.InvalidArgument { msg: "${arg} must be greater than 0" }
+            }
+            out.interval_secs = .Some(secs)
+            i += 2
+            continue
+        }
+        if arg == "--webhook" {
+            let v = next_val(args, i, arg)?
+            out.webhook_url = .Some(v)
+            i += 2
+            continue
+        }
+        if arg.starts_with("-") {
+            fail CliError.InvalidArgument { msg: "unknown flag '${arg}'" }
+        }
+        out.targets.push(arg.clone())
+        i += 1
+    }
+    out
+}
+
+/// Apply parsed CLI overrides on top of env-loaded `TowerConfig`.
+pub fn apply_cli_overrides(mut cfg: bloodtower_core.config.TowerConfig, cli: CliArgs) {
+    if cli.run_once { cfg.run_once = true }
+    if cli.dry_run { cfg.monitor_only = true }
+    if cli.socket_path is .Some(v) { cfg.socket_path = v.clone() }
+    if cli.bind_addr is .Some(v) { cfg.bind_addr = v.clone() }
+    if cli.port is .Some(v) { cfg.port = v }
+    if cli.db_path is .Some(v) { cfg.db_path = v.clone() }
+    if cli.schedule is .Some(v) { cfg.schedule = .Some(v.clone()) }
+    if cli.interval_secs is .Some(v) { cfg.poll_interval_secs = v }
+    if cli.label_enable is .Some(v) { cfg.label_enable = v }
+    if cli.cleanup is .Some(v) { cfg.cleanup = v }
+    if cli.include_stopped is .Some(v) { cfg.include_stopped = v }
+    if cli.revive_stopped is .Some(v) { cfg.revive_stopped = v }
+    if cli.webhook_url is .Some(v) { cfg.webhook_url = .Some(v.clone()) }
+    if !cli.targets.is_empty() { cfg.target_containers = cli.targets.clone() }
+}
+
+priv fn collect_env_map() -> Map<str, str> needs { std.sys.Env } {
+    let keys: [str; 31] = [
+        "TZ",
+        "DOCKER_HOST",
+        "BLOODTOWER_SOCKET",
+        "BLOODTOWER_BIND",
+        "BLOODTOWER_PORT",
+        "BLOODTOWER_DB",
+        "BLOODTOWER_SCHEDULE",
+        "WATCHTOWER_SCHEDULE",
+        "BLOODTOWER_POLL_INTERVAL",
+        "WATCHTOWER_POLL_INTERVAL",
+        "BLOODTOWER_LABEL_ENABLE",
+        "WATCHTOWER_LABEL_ENABLE",
+        "BLOODTOWER_MONITOR_ONLY",
+        "WATCHTOWER_MONITOR_ONLY",
+        "BLOODTOWER_DRY_RUN",
+        "BLOODTOWER_CLEANUP",
+        "WATCHTOWER_CLEANUP",
+        "BLOODTOWER_INCLUDE_STOPPED",
+        "WATCHTOWER_INCLUDE_STOPPED",
+        "BLOODTOWER_REVIVE_STOPPED",
+        "WATCHTOWER_REVIVE_STOPPED",
+        "BLOODTOWER_INCLUDE_RESTARTING",
+        "WATCHTOWER_INCLUDE_RESTARTING",
+        "BLOODTOWER_ROLLING_RESTART",
+        "WATCHTOWER_ROLLING_RESTART",
+        "BLOODTOWER_RUN_ONCE",
+        "WATCHTOWER_RUN_ONCE",
+        "BLOODTOWER_STOP_TIMEOUT",
+        "WATCHTOWER_TIMEOUT",
+        "BLOODTOWER_HEALTH_TIMEOUT",
+        "WATCHTOWER_HEALTH_TIMEOUT",
+    ]
+    let m: Map<str, str> = Map.new()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if std.sys.Env.var(k) is .Some(v) {
+            m.insert(k.clone(), move v)
+        }
+    }
+    let extra_keys: [str; 6] = [
+        "BLOODTOWER_SCOPE",
+        "WATCHTOWER_SCOPE",
+        "BLOODTOWER_WEBHOOK_URL",
+        "WATCHTOWER_NOTIFICATION_URL",
+        "BLOODTOWER_DISABLE_CONTAINERS",
+        "WATCHTOWER_DISABLE_CONTAINERS",
+    ]
+    for i in 0..extra_keys.len() {
+        let k = extra_keys[i]
+        if std.sys.Env.var(k) is .Some(v) {
+            m.insert(k.clone(), move v)
+        }
+    }
+    m
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let cli = match (try parse_cli_args(args)) {
+            .Ok(c) => c,
+            .Err(CliError.InvalidArgument { msg }) => {
+                std.sys.Stdio.eprintln("bloodtower: ${msg}")
+                print_help()
+                return 2u8
+            }
+        }
+        if cli.show_help {
+            print_help()
+            return 0u8
+        }
+        if cli.show_version {
+            try {
+                std.sys.Stdio.write_out("bloodtower ${bloodtower_core.VERSION}\n")?
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    std.sys.Stdio.eprintln("bloodtower: stdout write failed (${kind})")
+                    return 1u8
+                }
+            }
+            return 0u8
+        }
+
+        let env_map = collect_env_map()
+        let cfg = bloodtower_core.config.config_from_env(env_map)
+        apply_cli_overrides(mut cfg, cli)
+
+        if cfg.run_once {
+            provide {
+                std.tasks.PoolTasks,
+                http.DnsLookup,
+                tls.Unaudited,
+                http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+            } {
+                return bloodtower.daemon.run_once(cfg)
+            }
+        }
+
+        // Open SignalWatcher before PoolTasks so worker threads inherit blocked SIGINT/SIGTERM.
+        let sig_watcher: Option<std.sys.SignalWatcher> = try {
+            .Some(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+
+        provide {
+            std.tasks.PoolTasks,
+            http.DnsLookup,
+            tls.Unaudited,
+            http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+        } {
+            bloodtower.daemon.run_daemon(cfg, move sig_watcher)
+        }
+    }
+}
+
+priv fn next_val(args: [str], i: u64, flag: str) -> str fails { CliError } {
+    if i + 1 >= args.len() {
+        fail CliError.InvalidArgument { msg: "missing value for ${flag}" }
+    }
+    args[i + 1].clone()
+}
+
+priv fn parse_port(raw: str, flag: str) -> u16 fails { CliError } {
+    let n = try {
+        std.num.parse_u64(raw.trim())?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => {
+            fail CliError.InvalidArgument { msg: "invalid port '${raw}' for ${flag}" }
+        }
+    }
+    if n == 0 || n > 65535 {
+        fail CliError.InvalidArgument { msg: "port out of range '${raw}' for ${flag}" }
+    }
+    n.to_u16()
+}
+
+priv fn print_help() needs { std.sys.Stdio } {
+    let help = """
+bloodtower ${bloodtower_core.VERSION} — First-party Blood drop-in replacement for Watchtower
+
+Usage:
+  bloodtower [OPTIONS] [CONTAINER...]
+
+Options:
+  --run-once, -R          Run one check/update cycle and exit
+  --dry-run               Check for updates without mutating containers (monitor-only)
+  --socket, -H PATH       Docker Engine Unix socket path (default: /var/run/docker.sock)
+  --bind IP               Web UI & JSON API bind IP (default: 0.0.0.0)
+  --port PORT             Web UI & JSON API port (default: 8080)
+  --db PATH               SQLite history database path (default: /data/bloodtower.db)
+  --schedule, -s CRON     5-field or 6-field Watchtower cron expression (e.g. '0 0 3 * * *')
+  --interval, -i SECS     Poll interval in seconds when no schedule is set (default: 86400)
+  --label-enable          Only update containers with enable=true label
+  --cleanup, -c           Remove old images after updating
+  --include-stopped, -S   Include stopped containers
+  --revive-stopped        Start stopped containers after updating them
+  --webhook URL           Optional generic JSON or Discord webhook URL
+  -V, --version           Print version
+  -h, --help              Show this help
+
+Watchtower Environment Compatibility:
+  TZ, DOCKER_HOST, WATCHTOWER_SCHEDULE, WATCHTOWER_POLL_INTERVAL,
+  WATCHTOWER_LABEL_ENABLE, WATCHTOWER_MONITOR_ONLY, WATCHTOWER_CLEANUP,
+  WATCHTOWER_INCLUDE_STOPPED, WATCHTOWER_REVIVE_STOPPED, WATCHTOWER_TIMEOUT,
+  WATCHTOWER_SCOPE, WATCHTOWER_RUN_ONCE, WATCHTOWER_NOTIFICATION_URL
+"""
+    try {
+        std.sys.Stdio.write_out(help)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("bloodtower: help write failed (${kind})")
+        }
+    }
+}

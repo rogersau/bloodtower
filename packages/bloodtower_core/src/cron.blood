@@ -1,0 +1,533 @@
+namespace bloodtower_core.cron
+
+/// Error returned when parsing a 5-field or 6-field Watchtower cron expression fails.
+@derive(Eq, Show)
+pub enum CronError {
+    Empty,
+    WrongFieldCount { count: u64 },
+    UnknownPreset { name: str },
+    InvalidField { field: str, token: str },
+    OutOfRange { field: str, value: u64, min: u64, max: u64 },
+    InvalidStep { field: str, token: str },
+}
+
+/// Parsed cron schedule supporting both standard 5-field and Watchtower 6-field (with seconds).
+@derive(Eq, Show)
+pub struct CronExpr {
+    pub raw: str,
+    pub seconds_mask: u64,
+    pub minutes_mask: u64,
+    pub hours_mask: u32,
+    pub dom_mask: u32,
+    pub dom_wildcard: bool,
+    pub months_mask: u16,
+    pub dow_mask: u8,
+    pub dow_wildcard: bool,
+}
+
+/// Parse a 5-field (`min hour dom month dow`), 6-field (`sec min hour dom month dow`),
+/// or preset (`@daily`, `@hourly`, `@weekly`, `@monthly`, `@yearly`, `@annually`, `@midnight`) cron string.
+pub fn parse_cron(expr: str) -> CronExpr fails { CronError } {
+    let trimmed = expr.trim()
+    if trimmed.is_empty() {
+        fail CronError.Empty
+    }
+
+    if trimmed.starts_with("@") {
+        let lower = std.text.ascii_lower_str(trimmed)
+        let expanded = match lower {
+            "@yearly" | "@annually" => "0 0 0 1 1 *",
+            "@monthly" => "0 0 0 1 * *",
+            "@weekly" => "0 0 0 * * 0",
+            "@daily" | "@midnight" => "0 0 0 * * *",
+            "@hourly" => "0 0 * * * *",
+            _ => fail CronError.UnknownPreset { name: trimmed },
+        }
+        return parse_cron(expanded)?
+    }
+
+    let fields = split_whitespace(trimmed)
+    let count = fields.len()
+    if count != 5 && count != 6 {
+        fail CronError.WrongFieldCount { count }
+    }
+
+    let sec_str = if count == 6 { fields[0] } else { "0" }
+    let offset: u64 = if count == 6 { 1 } else { 0 }
+    let min_str = fields[offset]
+    let hour_str = fields[offset + 1]
+    let dom_str = fields[offset + 2]
+    let mon_str = fields[offset + 3]
+    let dow_str = fields[offset + 4]
+
+    let (sec_mask, _) = parse_field_u64("second", sec_str, 0, 59, false, false)?
+    let (min_mask, _) = parse_field_u64("minute", min_str, 0, 59, false, false)?
+    let (hour_mask_64, _) = parse_field_u64("hour", hour_str, 0, 23, false, false)?
+    let (dom_mask_64, dom_wild) = parse_field_u64("day_of_month", dom_str, 1, 31, false, false)?
+    let (mon_mask_64, _) = parse_field_u64("month", mon_str, 1, 12, true, false)?
+    let (dow_mask_64, dow_wild) = parse_field_u64("day_of_week", dow_str, 0, 7, false, true)?
+
+    // Fold Sunday=7 into bit 0.
+    let dow_folded = (dow_mask_64 & 0x7fu64) | (if (dow_mask_64 & (1u64 << 7u64)) != 0 { 1u64 } else { 0u64 })
+
+    CronExpr {
+        raw: trimmed,
+        seconds_mask: sec_mask,
+        minutes_mask: min_mask,
+        hours_mask: hour_mask_64.to_u32(),
+        dom_mask: dom_mask_64.to_u32(),
+        dom_wildcard: dom_wild,
+        months_mask: mon_mask_64.to_u16(),
+        dow_mask: dow_folded.to_u8(),
+        dow_wildcard: dow_wild,
+    }
+}
+
+/// Check whether `dt` matches this cron expression.
+pub fn CronExpr.matches_datetime(expr: CronExpr, dt: std.time.DateTime) -> bool {
+    let sec: u64 = dt.time.second.to_u64()
+    let min: u64 = dt.time.minute.to_u64()
+    let hour: u32 = dt.time.hour.to_u32()
+    let dom: u32 = dt.date.day.to_u32()
+    let mon: u16 = dt.date.month.to_u16()
+    let dow: u8 = weekday_to_cron_num(std.time.weekday(dt.date))
+
+    if (expr.seconds_mask & (1u64 << sec)) == 0 { return false }
+    if (expr.minutes_mask & (1u64 << min)) == 0 { return false }
+    if (expr.hours_mask & (1u32 << hour)) == 0 { return false }
+    if (expr.months_mask & (1u16 << mon)) == 0 { return false }
+
+    let dom_ok = (expr.dom_mask & (1u32 << dom)) != 0
+    let dow_ok = (expr.dow_mask & (1u8 << dow)) != 0
+    if expr.dom_wildcard && expr.dow_wildcard {
+        true
+    } else if expr.dom_wildcard {
+        dow_ok
+    } else if expr.dow_wildcard {
+        dom_ok
+    } else {
+        // Standard Vixie/Watchtower cron: if both DOM and DOW are restricted, either match fires.
+        dom_ok || dow_ok
+    }
+}
+
+/// Check whether a Unix epoch timestamp (in seconds) matches the cron expression at `offset_secs`.
+pub fn CronExpr.matches_epoch_secs(expr: CronExpr, epoch_secs: i64, offset_secs: i64) -> bool {
+    let dt = datetime_at_offset(epoch_secs, offset_secs)
+    expr.matches_datetime(dt)
+}
+
+/// Compute the next Unix epoch second strictly greater than `after_epoch_secs` that matches
+/// `expr` at fixed timezone offset `offset_secs` (e.g. `36000` for UTC+10 / AEST, `39600` for UTC+11 / AEDT).
+pub fn CronExpr.next_fire_after(expr: CronExpr, after_epoch_secs: i64, offset_secs: i64) -> Option<i64> {
+    let local_start = after_epoch_secs + offset_secs + 1
+    let .Some(local_hit) = next_local_fire_at_or_after(expr, local_start) else {
+        return .None
+    }
+    .Some(local_hit - offset_secs)
+}
+
+/// Compute the next Unix epoch second strictly greater than `after_epoch_secs` using a dynamic
+/// timezone offset function `offset_at_utc(utc_secs) -> offset_secs` (supports DST transitions like Australia/Sydney).
+pub fn CronExpr.next_fire_with_offset(
+    expr: CronExpr,
+    after_epoch_secs: i64,
+    offset_at_utc: i64 -> i64,
+) -> Option<i64> {
+    let base_offset = offset_at_utc(after_epoch_secs + 1)
+    let .Some(first_cand) = expr.next_fire_after(after_epoch_secs, base_offset) else {
+        return .None
+    }
+    let cand_offset = offset_at_utc(first_cand)
+    if cand_offset == base_offset {
+        return .Some(first_cand)
+    }
+    // Re-evaluate at the candidate's true DST offset (handles spring-forward / fall-back).
+    let .Some(adjusted) = expr.next_fire_after(after_epoch_secs, cand_offset) else {
+        return .None
+    }
+    if adjusted > after_epoch_secs && expr.matches_epoch_secs(adjusted, offset_at_utc(adjusted)) {
+        return .Some(adjusted)
+    }
+    // Fallback: search forward from candidate window at its offset.
+    expr.next_fire_after(first_cand, cand_offset)
+}
+
+/// Parse common fixed timezone offset strings (e.g., `UTC`, `Z`, `UTC+10`, `+10:00`, `-05:30`, `AEST`, `AEDT`).
+pub fn parse_tz_offset_secs(tz: str) -> Option<i64> {
+    let t = tz.trim()
+    if t.is_empty() { return .Some(0) }
+    let upper = std.text.ascii_upper_str(t)
+    if upper == "UTC" || upper == "GMT" || upper == "Z" || upper == "ETC/UTC" || upper == "ETC/GMT" {
+        return .Some(0)
+    }
+    if upper == "AEST" { return .Some(10 * 3600) }
+    if upper == "AEDT" { return .Some(11 * 3600) }
+    if upper == "ACST" { return .Some(9 * 3600 + 1800) }
+    if upper == "AWST" { return .Some(8 * 3600) }
+    if upper == "EST" { return .Some(-5 * 3600) }
+    if upper == "EDT" { return .Some(-4 * 3600) }
+    if upper == "PST" { return .Some(-8 * 3600) }
+    if upper == "PDT" { return .Some(-7 * 3600) }
+
+    let stripped = if upper.starts_with("UTC") {
+        let rest: view str = upper[3..]
+        rest.to_owned()
+    } else if upper.starts_with("GMT") {
+        let rest: view str = upper[3..]
+        rest.to_owned()
+    } else {
+        upper
+    }
+
+    if stripped.len() < 2 { return .None }
+    let sign_byte = stripped.byte(0)
+    let sign: i64 = if sign_byte == '+' {
+        1
+    } else if sign_byte == '-' {
+        -1
+    } else {
+        return .None
+    }
+    let body_view: view str = stripped[1..]
+    let body = body_view.to_owned()
+    let hours: u64 = 0
+    let mins: u64 = 0
+    if body.contains(":") {
+        let parts = body.split(":")
+        if parts.len() != 2 { return .None }
+        let .Some(h) = try_parse_u64(parts[0]) else { return .None }
+        let .Some(m) = try_parse_u64(parts[1]) else { return .None }
+        hours = h
+        mins = m
+    } else if body.len() == 4 {
+        let h_v: view str = body[0..2]
+        let m_v: view str = body[2..4]
+        let .Some(h) = try_parse_u64(h_v.to_owned()) else { return .None }
+        let .Some(m) = try_parse_u64(m_v.to_owned()) else { return .None }
+        hours = h
+        mins = m
+    } else {
+        let .Some(h) = try_parse_u64(body) else { return .None }
+        hours = h
+    }
+    if hours > 14 || mins >= 60 { return .None }
+    .Some(sign * (hours.to_i64() * 3600 + mins.to_i64() * 60))
+}
+
+/// Convert Unix epoch seconds + offset seconds into a `std.time.DateTime`.
+pub fn datetime_at_offset(epoch_secs: i64, offset_secs: i64) -> std.time.DateTime {
+    let ts = std.time.Timestamp { ns: epoch_secs * 1_000_000_000 }
+    std.time.at_offset(ts, offset_secs)
+}
+
+priv fn next_local_fire_at_or_after(expr: CronExpr, start_local_secs: i64) -> Option<i64> {
+    let dt0 = datetime_at_offset(start_local_secs, 0)
+    let year: i32 = dt0.date.year
+    let max_year: i32 = year + 8
+    let month: u8 = dt0.date.month
+    let day: u8 = dt0.date.day
+    let hour: u8 = dt0.time.hour
+    let minute: u8 = dt0.time.minute
+    let second: u8 = dt0.time.second
+
+    while year <= max_year {
+        // 1. Advance month if not matched.
+        if (expr.months_mask & (1u16 << month.to_u16())) == 0 {
+            if month == 12u8 {
+                year += 1i32
+                month = 1u8
+            } else {
+                month += 1u8
+            }
+            day = 1u8
+            hour = 0u8
+            minute = 0u8
+            second = 0u8
+            continue
+        }
+
+        // 2. Check day validity and DOM/DOW match.
+        let m_ref = std.time.Month(month)
+        let dim = std.time.days_in_month(year, m_ref)
+        if day > dim {
+            if month == 12u8 {
+                year += 1i32
+                month = 1u8
+            } else {
+                month += 1u8
+            }
+            day = 1u8
+            hour = 0u8
+            minute = 0u8
+            second = 0u8
+            continue
+        }
+        let d_ref = std.time.Day(day)
+        let d_res = try std.time.date(year, m_ref, d_ref)
+        let .Ok(date_val) = d_res else {
+            day += 1u8
+            hour = 0u8
+            minute = 0u8
+            second = 0u8
+            continue
+        }
+        let dow = weekday_to_cron_num(std.time.weekday(date_val))
+        let dom_ok = (expr.dom_mask & (1u32 << day.to_u32())) != 0
+        let dow_ok = (expr.dow_mask & (1u8 << dow)) != 0
+        let day_match = if expr.dom_wildcard && expr.dow_wildcard {
+            true
+        } else if expr.dom_wildcard {
+            dow_ok
+        } else if expr.dow_wildcard {
+            dom_ok
+        } else {
+            dom_ok || dow_ok
+        }
+        if !day_match {
+            day += 1u8
+            hour = 0u8
+            minute = 0u8
+            second = 0u8
+            continue
+        }
+
+        // 3. Advance hour if not matched.
+        if (expr.hours_mask & (1u32 << hour.to_u32())) == 0 {
+            if hour == 23u8 {
+                day += 1u8
+                hour = 0u8
+            } else {
+                hour += 1u8
+            }
+            minute = 0u8
+            second = 0u8
+            continue
+        }
+
+        // 4. Advance minute if not matched.
+        if (expr.minutes_mask & (1u64 << minute.to_u64())) == 0 {
+            if minute == 59u8 {
+                if hour == 23u8 {
+                    day += 1u8
+                    hour = 0u8
+                } else {
+                    hour += 1u8
+                }
+                minute = 0u8
+            } else {
+                minute += 1u8
+            }
+            second = 0u8
+            continue
+        }
+
+        // 5. Advance second if not matched.
+        if (expr.seconds_mask & (1u64 << second.to_u64())) == 0 {
+            if second == 59u8 {
+                if minute == 59u8 {
+                    if hour == 23u8 {
+                        day += 1u8
+                        hour = 0u8
+                    } else {
+                        hour += 1u8
+                    }
+                    minute = 0u8
+                } else {
+                    minute += 1u8
+                }
+                second = 0u8
+            } else {
+                second += 1u8
+            }
+            continue
+        }
+
+        // All fields match! Convert civil date + time to local epoch seconds.
+        let days = std.time.days_from_civil(date_val)
+        let total_secs = days * 86400
+            + hour.to_i64() * 3600
+            + minute.to_i64() * 60
+            + second.to_i64()
+        return .Some(total_secs)
+    }
+
+    .None
+}
+
+priv fn weekday_to_cron_num(w: std.time.Weekday) -> u8 {
+    match w {
+        .Sun => 0u8,
+        .Mon => 1u8,
+        .Tue => 2u8,
+        .Wed => 3u8,
+        .Thu => 4u8,
+        .Fri => 5u8,
+        .Sat => 6u8,
+    }
+}
+
+priv fn parse_field_u64(
+    field_name: str,
+    raw: str,
+    min_val: u64,
+    max_val: u64,
+    allow_months: bool,
+    allow_dows: bool,
+) -> (u64, bool) fails { CronError } {
+    if raw.is_empty() {
+        fail CronError.InvalidField { field: field_name.clone(), token: raw.clone() }
+    }
+    let is_wild = raw == "*" || raw == "?"
+    let mask: u64 = 0
+    let parts = raw.split(",")
+    for i in 0..parts.len() {
+        let item = parts[i].trim()
+        if item.is_empty() {
+            fail CronError.InvalidField { field: field_name.clone(), token: raw.clone() }
+        }
+        let part_mask = parse_item_mask(field_name, item, min_val, max_val, allow_months, allow_dows)?
+        mask |= part_mask
+    }
+    if mask == 0 {
+        fail CronError.InvalidField { field: field_name.clone(), token: raw.clone() }
+    }
+    (mask, is_wild)
+}
+
+priv fn parse_item_mask(
+    field_name: str,
+    item: str,
+    min_val: u64,
+    max_val: u64,
+    allow_months: bool,
+    allow_dows: bool,
+) -> u64 fails { CronError } {
+    let range_part = item.clone()
+    let step: u64 = 1
+    if item.contains("/") {
+        let slash_parts = item.split("/")
+        if slash_parts.len() != 2 {
+            fail CronError.InvalidStep { field: field_name.clone(), token: item.clone() }
+        }
+        range_part = slash_parts[0].trim()
+        let .Some(s) = try_parse_u64(slash_parts[1].trim()) else {
+            fail CronError.InvalidStep { field: field_name.clone(), token: item.clone() }
+        }
+        if s == 0 {
+            fail CronError.InvalidStep { field: field_name.clone(), token: item.clone() }
+        }
+        step = s
+    }
+
+    let start: u64 = 0
+    let end: u64 = 0
+    if range_part == "*" || range_part == "?" {
+        start = min_val
+        end = max_val
+    } else if range_part.contains("-") {
+        let dash_parts = range_part.split("-")
+        if dash_parts.len() != 2 {
+            fail CronError.InvalidField { field: field_name.clone(), token: item.clone() }
+        }
+        start = parse_atom(field_name, dash_parts[0].trim(), min_val, max_val, allow_months, allow_dows)?
+        end = parse_atom(field_name, dash_parts[1].trim(), min_val, max_val, allow_months, allow_dows)?
+        if start > end {
+            fail CronError.InvalidField { field: field_name.clone(), token: item.clone() }
+        }
+    } else {
+        start = parse_atom(field_name, range_part, min_val, max_val, allow_months, allow_dows)?
+        end = if item.contains("/") { max_val } else { start }
+    }
+
+    let mask: u64 = 0
+    let v = start
+    while v <= end {
+        mask |= (1u64 << v)
+        if v + step > end { break }
+        v += step
+    }
+    mask
+}
+
+priv fn parse_atom(
+    field_name: str,
+    tok: str,
+    min_val: u64,
+    max_val: u64,
+    allow_months: bool,
+    allow_dows: bool,
+) -> u64 fails { CronError } {
+    if tok.is_empty() {
+        fail CronError.InvalidField { field: field_name.clone(), token: tok.clone() }
+    }
+    let upper = std.text.ascii_upper_str(tok)
+    if allow_months {
+        let m: Option<u64> = match upper {
+            "JAN" => .Some(1),
+            "FEB" => .Some(2),
+            "MAR" => .Some(3),
+            "APR" => .Some(4),
+            "MAY" => .Some(5),
+            "JUN" => .Some(6),
+            "JUL" => .Some(7),
+            "AUG" => .Some(8),
+            "SEP" => .Some(9),
+            "OCT" => .Some(10),
+            "NOV" => .Some(11),
+            "DEC" => .Some(12),
+            _ => .None,
+        }
+        if m is .Some(v) { return v }
+    }
+    if allow_dows {
+        let d: Option<u64> = match upper {
+            "SUN" => .Some(0),
+            "MON" => .Some(1),
+            "TUE" => .Some(2),
+            "WED" => .Some(3),
+            "THU" => .Some(4),
+            "FRI" => .Some(5),
+            "SAT" => .Some(6),
+            _ => .None,
+        }
+        if d is .Some(v) { return v }
+    }
+
+    let .Some(val) = try_parse_u64(tok) else {
+        fail CronError.InvalidField { field: field_name.clone(), token: tok.clone() }
+    }
+    if val < min_val || val > max_val {
+        fail CronError.OutOfRange { field: field_name.clone(), value: val, min: min_val, max: max_val }
+    }
+    val
+}
+
+priv fn split_whitespace(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let raw = std.bytes.of_str(s)
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            if !cur.is_empty() {
+                out.push(cur.to_str() ?? "")
+                cur.clear()
+            }
+        } else {
+            cur.push_byte(b)
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur.to_str() ?? "")
+    }
+    out
+}
+
+priv fn try_parse_u64(s: str) -> Option<u64> {
+    try {
+        .Some(std.num.parse_u64(s)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+}

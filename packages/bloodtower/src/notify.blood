@@ -1,0 +1,110 @@
+namespace bloodtower.notify
+
+/// Resolve a Watchtower/Shoutrrr `discord://token@id` URL or keep a direct HTTP(S) webhook URL.
+pub fn resolve_webhook_url(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.starts_with("discord://") {
+        let rest_v: view str = trimmed[10..]
+        let rest = rest_v.to_owned()
+        if rest.contains("@") {
+            let parts = rest.split("@")
+            if parts.len() == 2 && !parts[0].is_empty() && !parts[1].is_empty() {
+                return "https://discord.com/api/webhooks/${parts[1]}/${parts[0]}"
+            }
+        }
+    }
+    trimmed
+}
+
+/// Detect whether the resolved webhook URL targets Discord.
+pub fn is_discord_webhook(url: str) -> bool {
+    let lower = std.text.ascii_lower_str(url)
+    lower.contains("discord.com/api/webhooks/") || lower.contains("discordapp.com/api/webhooks/")
+}
+
+/// Format a webhook JSON body (Discord-compatible `content` + `embeds` OR generic structured JSON).
+pub fn build_webhook_payload(
+    url: str,
+    run: bloodtower.history.RunRecord,
+    events: [bloodtower.history.ContainerEventRecord],
+) -> str {
+    if is_discord_webhook(url) {
+        let mode = if run.dry_run { "dry-run" } else { "live" }
+        let summary = "**BloodTower v${bloodtower_core.VERSION}** (${mode}, trigger: ${run.trigger}) — scanned ${run.scanned}, updated ${run.updated}, dry-run ${run.dry_run_updates}, rolled back ${run.rolled_back}, failed ${run.failed}"
+        let lines = summary
+        for i in 0..events.len() {
+            let ev = events[i]
+            if ev.outcome == "skipped" { continue }
+            lines.push("\n- `${ev.container_name}` (${ev.image}): **${ev.outcome}**")
+            if !ev.detail.is_empty() {
+                lines.push(" — ${ev.detail}")
+            }
+        }
+        let esc = bloodtower_core.json_escape(lines)
+        return "{\"username\":\"BloodTower\",\"content\":\"${esc}\"}"
+    }
+
+    let out = "{"
+    out.push("\"source\":\"bloodtower\",")
+    out.push("\"version\":\"${bloodtower_core.VERSION}\",")
+    out.push("\"trigger\":\"${bloodtower_core.json_escape(run.trigger)}\",")
+    out.push("\"dry_run\":${run.dry_run},")
+    out.push("\"started_at\":${run.started_at},")
+    out.push("\"finished_at\":${run.finished_at},")
+    out.push("\"scanned\":${run.scanned},")
+    out.push("\"updated\":${run.updated},")
+    out.push("\"skipped\":${run.skipped},")
+    out.push("\"dry_run_updates\":${run.dry_run_updates},")
+    out.push("\"rolled_back\":${run.rolled_back},")
+    out.push("\"failed\":${run.failed},")
+    out.push("\"events\":[")
+    for i in 0..events.len() {
+        let ev = events[i]
+        if i > 0 { out.push(",") }
+        out.push("{\"container\":\"${bloodtower_core.json_escape(ev.container_name)}\",")
+        out.push("\"image\":\"${bloodtower_core.json_escape(ev.image)}\",")
+        out.push("\"outcome\":\"${bloodtower_core.json_escape(ev.outcome)}\",")
+        out.push("\"detail\":\"${bloodtower_core.json_escape(ev.detail)}\"}")
+    }
+    out.push("]}")
+    out
+}
+
+/// Deliver a webhook notification over HTTP/HTTPS via `http.Client` (`http.ClientFetch`).
+pub fn send_webhook(
+    raw_url: str,
+    run: bloodtower.history.RunRecord,
+    events: [bloodtower.history.ContainerEventRecord],
+    timeout_ms: u64,
+) -> Result<(), str>
+needs { http.Client } {
+    let url = resolve_webhook_url(raw_url)
+    if url.is_empty() {
+        return .Ok(())
+    }
+    let payload = build_webhook_payload(url, run, events)
+    let opts = http.RequestOptions {
+        headers: [
+            ("Content-Type", "application/json"),
+            ("User-Agent", "BloodTower/${bloodtower_core.VERSION}"),
+        ],
+        timeout: .Some(http.ClientTimeout {
+            connect_ms: timeout_ms,
+            headers_ms: timeout_ms,
+            total_ms: timeout_ms,
+            idle_ms: timeout_ms,
+        }),
+        max_response_bytes: .Some(65536),
+    }
+    let res = try http.Client.post(url, http.ClientBody.Json { data: payload }, opts)
+    match res {
+        .Ok(resp) => {
+            if resp.status >= 200u16 && resp.status < 300u16 {
+                .Ok(())
+            } else {
+                .Err("webhook returned HTTP ${resp.status}")
+            }
+        }
+        .Err(err) => .Err("webhook request failed: ${err}"),
+    }
+}

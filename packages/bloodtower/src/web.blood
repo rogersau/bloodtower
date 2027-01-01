@@ -1,0 +1,292 @@
+namespace bloodtower.web
+
+/// Manual run request queued via `POST /api/run`.
+@derive(Copy, Eq, Show)
+pub struct RunTrigger {
+    pub dry_run: bool,
+}
+
+const ROUTE_DASHBOARD: u32 = 1u32
+const ROUTE_HEALTH: u32 = 2u32
+const ROUTE_STATUS: u32 = 3u32
+const ROUTE_HISTORY: u32 = 4u32
+const ROUTE_RUN: u32 = 5u32
+
+/// Built-in dark Web UI & JSON API served via `http.App` (default `:8080`).
+pub layer TowerApp(
+    state: std.sync.Shared<std.sync.Mutex<bloodtower.runner.TowerRuntimeState>>,
+    db_path: str,
+    run_sink: std.sync.Sink<RunTrigger>,
+): http.App
+needs { std.sys.Clock, std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/", ROUTE_DASHBOARD)?
+        b.add(http.Method.Get, "/health", ROUTE_HEALTH)?
+        b.add(http.Method.Get, "/api/status", ROUTE_STATUS)?
+        b.add(http.Method.Get, "/api/history", ROUTE_HISTORY)?
+        b.add(http.Method.Post, "/api/run", ROUTE_RUN)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let rid = req.route_id()
+        let now = bloodtower.runner.now_unix_secs()
+
+        if rid == ROUTE_HEALTH {
+            let (ok, running) = std.sync.Shared.with_mutex(state) { st =>
+                (st.docker_connected, st.running_cycle)
+            }
+            let body = "{\"status\":\"ok\",\"version\":\"${bloodtower_core.VERSION}\",\"docker_connected\":${ok},\"running\":${running}}"
+            return json_resp(200u16, body)
+        }
+
+        if rid == ROUTE_STATUS {
+            let body = std.sync.Shared.with_mutex(state) { st =>
+                render_status_json(st, now)
+            }
+            return json_resp(200u16, body)
+        }
+
+        if rid == ROUTE_HISTORY {
+            let body = render_history_json(db_path)
+            return json_resp(200u16, body)
+        }
+
+        if rid == ROUTE_RUN {
+            let already_running = std.sync.Shared.with_mutex(state) { st => st.running_cycle }
+            if already_running {
+                return json_resp(409u16, "{\"accepted\":false,\"message\":\"update cycle already in progress\"}")
+            }
+            let default_dry = std.sync.Shared.with_mutex(state) { st => st.dry_run_default }
+            let dry_run = parse_run_dry_flag(req, default_dry)
+            match run_sink.try_send(RunTrigger { dry_run }) {
+                .Ok(()) => {
+                    return json_resp(202u16, "{\"accepted\":true,\"dry_run\":${dry_run}}")
+                }
+                .Err(_) => {
+                    return json_resp(409u16, "{\"accepted\":false,\"message\":\"run already queued\"}")
+                }
+            }
+        }
+
+        text_resp(200u16, "text/html; charset=utf-8", DASHBOARD_HTML)
+    }
+}
+
+priv fn parse_run_dry_flag(req: http.Request, fallback: bool) -> bool {
+    let q_str = std.text.from_utf8_lossy(req.query())
+    if q_str.contains("dry_run=true") || q_str.contains("dry_run=1") {
+        return true
+    }
+    if q_str.contains("dry_run=false") || q_str.contains("dry_run=0") {
+        return false
+    }
+    let body = req.body_bytes()
+    if !body.is_empty() {
+        let cur = std.json.Cursor.new(body)
+        let opt_b: Option<bool> = try {
+            cur.opt_bool("dry_run")?
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        if opt_b is .Some(v) { return v }
+    }
+    fallback
+}
+
+pub fn render_status_json(st: bloodtower.runner.TowerRuntimeState, now_s: i64) -> str {
+    let uptime = if st.started_at > 0 && now_s >= st.started_at {
+        now_s - st.started_at
+    } else {
+        0
+    }
+    let out = "{"
+    out.push("\"version\":\"${bloodtower_core.VERSION}\",")
+    out.push("\"docker_connected\":${st.docker_connected},")
+    out.push("\"running\":${st.running_cycle},")
+    out.push("\"uptime_seconds\":${uptime},")
+    out.push("\"schedule\":\"${bloodtower_core.json_escape(st.schedule_display)}\",")
+    out.push("\"tz\":\"${bloodtower_core.json_escape(st.tz)}\",")
+    out.push("\"dry_run_default\":${st.dry_run_default},")
+    out.push("\"label_enable\":${st.label_enable},")
+    out.push("\"cleanup\":${st.cleanup},")
+    match st.next_run_epoch {
+        .Some(t) => out.push("\"next_run_epoch\":${t},"),
+        .None => out.push("\"next_run_epoch\":null,"),
+    }
+    match st.last_run {
+        .Some(r) => {
+            out.push("\"last_run\":")
+            push_run_json(mut out, r)
+            out.push(",")
+        }
+        .None => out.push("\"last_run\":null,"),
+    }
+    out.push("\"last_error\":\"${bloodtower_core.json_escape(st.last_error)}\",")
+    out.push("\"containers\":[")
+    for i in 0..st.managed.len() {
+        let c = st.managed[i]
+        if i > 0 { out.push(",") }
+        out.push("{\"id\":\"${bloodtower_core.json_escape(c.id)}\",")
+        out.push("\"name\":\"${bloodtower_core.json_escape(c.name)}\",")
+        out.push("\"image\":\"${bloodtower_core.json_escape(c.image)}\",")
+        out.push("\"state\":\"${bloodtower_core.json_escape(c.state)}\",")
+        out.push("\"policy\":\"${bloodtower_core.json_escape(c.policy)}\",")
+        out.push("\"is_self\":${c.is_self}}")
+    }
+    out.push("]}")
+    out
+}
+
+priv fn render_history_json(db_path: str) -> str needs { std.sys.Fs } {
+    if db_path.is_empty() {
+        return "{\"runs\":[],\"events\":[]}"
+    }
+    let store_res = try bloodtower.history.HistoryStore.open(db_path)
+    match store_res {
+        .Err(err) => {
+            let esc = bloodtower_core.json_escape("${err}")
+            "{\"runs\":[],\"events\":[],\"error\":\"${esc}\"}"
+        }
+        .Ok(store) => {
+            defer bloodtower.history.HistoryStore.close(move store)
+            let runs = try { store.recent_runs(25)? } catch { bloodtower.history.HistoryError.Db { .. } => [] }
+            let events = try { store.recent_events(50)? } catch { bloodtower.history.HistoryError.Db { .. } => [] }
+            format_history_records_json(runs, events)
+        }
+    }
+}
+
+pub fn format_history_records_json(
+    runs: [bloodtower.history.RunRecord],
+    events: [bloodtower.history.ContainerEventRecord],
+) -> str {
+    let out = "{\"runs\":["
+    for i in 0..runs.len() {
+        if i > 0 { out.push(",") }
+        push_run_json(mut out, runs[i])
+    }
+    out.push("],\"events\":[")
+    for i in 0..events.len() {
+        let ev = events[i]
+        if i > 0 { out.push(",") }
+        out.push("{\"id\":${ev.id},\"run_id\":${ev.run_id},\"timestamp\":${ev.timestamp},")
+        out.push("\"container_name\":\"${bloodtower_core.json_escape(ev.container_name)}\",")
+        out.push("\"container_id\":\"${bloodtower_core.json_escape(ev.container_id)}\",")
+        out.push("\"image\":\"${bloodtower_core.json_escape(ev.image)}\",")
+        out.push("\"old_digest\":\"${bloodtower_core.json_escape(ev.old_digest)}\",")
+        out.push("\"new_digest\":\"${bloodtower_core.json_escape(ev.new_digest)}\",")
+        out.push("\"outcome\":\"${bloodtower_core.json_escape(ev.outcome)}\",")
+        out.push("\"detail\":\"${bloodtower_core.json_escape(ev.detail)}\"}")
+    }
+    out.push("]}")
+    out
+}
+
+priv fn push_run_json(mut out: str, r: bloodtower.history.RunRecord) {
+    out.push("{\"id\":${r.id},\"started_at\":${r.started_at},\"finished_at\":${r.finished_at},")
+    out.push("\"trigger\":\"${bloodtower_core.json_escape(r.trigger)}\",\"dry_run\":${r.dry_run},")
+    out.push("\"scanned\":${r.scanned},\"updated\":${r.updated},\"skipped\":${r.skipped},")
+    out.push("\"dry_run_updates\":${r.dry_run_updates},\"rolled_back\":${r.rolled_back},\"failed\":${r.failed},")
+    out.push("\"error\":\"${bloodtower_core.json_escape(r.error)}\"}")
+}
+
+priv fn json_resp(status: u16, body: str) -> http.Response {
+    http.Response.text(status, body.clone())
+        .with_header("Content-Type", "application/json; charset=utf-8")
+        .with_header("Cache-Control", "no-store")
+}
+
+priv fn text_resp(status: u16, ct: str, body: str) -> http.Response {
+    http.Response.text(status, body.clone())
+        .with_header("Content-Type", ct)
+        .with_header("Cache-Control", "no-store")
+}
+
+const DASHBOARD_HTML: str = r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>BloodTower — Container Updater</title>
+<style>
+  :root { --bg:#0b0d12; --card:#131722; --border:#232a3b; --fg:#e6ebf5; --muted:#8c96ad; --accent:#e04f5f; --ok:#3ecf8e; --warn:#f5a623; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:ui-sans-serif,system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--fg); line-height:1.45; }
+  .wrap { max-width:1080px; margin:0 auto; padding:24px 18px 48px; }
+  header { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px; margin-bottom:20px; border-bottom:1px solid var(--border); padding-bottom:16px; }
+  h1 { margin:0; font-size:1.35rem; letter-spacing:0.01em; display:flex; align-items:center; gap:10px; }
+  .badge { font-size:0.75rem; padding:3px 8px; border-radius:999px; background:#1c2233; border:1px solid var(--border); color:var(--muted); }
+  .badge.ok { color:var(--ok); border-color:#1e4d3a; background:#0f261e; }
+  .badge.err { color:var(--accent); border-color:#5b232a; background:#2b1216; }
+  .actions { display:flex; gap:8px; }
+  button { cursor:pointer; border:1px solid var(--border); background:#1a2030; color:var(--fg); padding:8px 14px; border-radius:8px; font-weight:600; font-size:0.85rem; }
+  button:hover { border-color:#3a4663; background:#222a3f; }
+  button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+  button.primary:hover { filter:brightness(1.08); }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(200px,1fr)); gap:12px; margin-bottom:20px; }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:14px 16px; }
+  .label { font-size:0.75rem; text-transform:uppercase; letter-spacing:0.06em; color:var(--muted); margin-bottom:4px; }
+  .val { font-size:1.05rem; font-weight:600; }
+  h2 { font-size:0.95rem; text-transform:uppercase; letter-spacing:0.06em; color:var(--muted); margin:22px 0 10px; }
+  table { width:100%; border-collapse:collapse; background:var(--card); border:1px solid var(--border); border-radius:10px; overflow:hidden; font-size:0.86rem; }
+  th, td { text-align:left; padding:9px 12px; border-bottom:1px solid var(--border); }
+  th { color:var(--muted); font-weight:600; background:#10141e; }
+  tr:last-child td { border-bottom:none; }
+  code { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:0.82rem; color:#c8d3eb; }
+  .pill { display:inline-block; padding:2px 7px; border-radius:6px; font-size:0.75rem; font-weight:600; background:#1c2233; color:var(--muted); }
+  .pill.updated { background:#0f261e; color:var(--ok); }
+  .pill.dry_run { background:#2a2210; color:var(--warn); }
+  .pill.rolled_back, .pill.failed { background:#2b1216; color:var(--accent); }
+  #toast { margin-top:8px; font-size:0.84rem; color:var(--muted); min-height:1.2em; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>BloodTower <span id="ver" class="badge">v0.1.0</span> <span id="sock" class="badge">connecting...</span></h1>
+    <div class="actions">
+      <button onclick="triggerRun(true)">Check Now (Dry Run)</button>
+      <button class="primary" onclick="triggerRun(false)">Run Update Now</button>
+    </div>
+  </header>
+  <div id="toast"></div>
+  <div class="grid">
+    <div class="card"><div class="label">Schedule</div><div class="val" id="sched">—</div></div>
+    <div class="card"><div class="label">Next Run</div><div class="val" id="next">—</div></div>
+    <div class="card"><div class="label">Policy</div><div class="val" id="pol">—</div></div>
+    <div class="card"><div class="label">Last Run</div><div class="val" id="last">—</div></div>
+  </div>
+  <h2>Containers</h2>
+  <table><thead><tr><th>Name</th><th>Image</th><th>State</th><th>Policy</th></tr></thead><tbody id="cts"></tbody></table>
+  <h2>Recent Events</h2>
+  <table><thead><tr><th>Time</th><th>Container</th><th>Image</th><th>Outcome</th><th>Detail</th></tr></thead><tbody id="evs"></tbody></table>
+</div>
+<script>
+function fmtTs(s){ if(!s) return '—'; return new Date(s*1000).toLocaleString(); }
+function esc(s){ return String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+async function refresh(){
+  try {
+    const [st, hi] = await Promise.all([fetch('/api/status').then(r=>r.json()), fetch('/api/history').then(r=>r.json())]);
+    document.getElementById('ver').textContent = 'v' + st.version;
+    const sock = document.getElementById('sock');
+    sock.textContent = st.running ? 'running cycle...' : (st.docker_connected ? 'docker ok' : 'docker offline');
+    sock.className = 'badge ' + (st.docker_connected ? 'ok' : 'err');
+    document.getElementById('sched').textContent = st.schedule + ' (' + st.tz + ')';
+    document.getElementById('next').textContent = fmtTs(st.next_run_epoch);
+    document.getElementById('pol').textContent = (st.label_enable ? 'label-enable' : 'all') + (st.dry_run_default ? ' · dry-run' : '') + (st.cleanup ? ' · cleanup' : '');
+    document.getElementById('last').textContent = st.last_run ? `${st.last_run.updated} upd / ${st.last_run.scanned} scan (${fmtTs(st.last_run.finished_at)})` : 'none yet';
+    document.getElementById('cts').innerHTML = (st.containers||[]).map(c=>`<tr><td><code>${esc(c.name)}</code>${c.is_self?' <span class="badge">self</span>':''}</td><td><code>${esc(c.image)}</code></td><td>${esc(c.state)}</td><td>${esc(c.policy)}</td></tr>`).join('') || '<tr><td colspan="4">No containers scanned yet.</td></tr>';
+    document.getElementById('evs').innerHTML = (hi.events||[]).slice(0,25).map(e=>`<tr><td>${fmtTs(e.timestamp)}</td><td><code>${esc(e.container_name)}</code></td><td><code>${esc(e.image)}</code></td><td><span class="pill ${esc(e.outcome)}">${esc(e.outcome)}</span></td><td>${esc(e.detail)}</td></tr>`).join('') || '<tr><td colspan="5">No update history yet.</td></tr>';
+  } catch (e) { document.getElementById('toast').textContent = 'Refresh error: ' + e; }
+}
+async function triggerRun(dry){
+  const r = await fetch('/api/run?dry_run=' + (dry ? 'true' : 'false'), { method:'POST' });
+  const j = await r.json();
+  document.getElementById('toast').textContent = j.accepted ? (dry ? 'Dry-run check triggered.' : 'Live update cycle triggered.') : (j.message || 'Busy');
+  setTimeout(refresh, 800);
+}
+refresh(); setInterval(refresh, 5000);
+</script>
+</body>
+</html>
+"#
