@@ -190,7 +190,11 @@ pub fn pull_image_path(image_ref: str) -> str {
 }
 
 pub fn inspect_image_path(image_ref: str) -> str {
-    let parsed = parse_image_ref(image_ref)
+    let trimmed = image_ref.trim()
+    if trimmed.starts_with("sha256:") {
+        return "/images/${url_encode(trimmed)}/json"
+    }
+    let parsed = parse_image_ref(trimmed)
     let full = if parsed.digest is .Some(dig) {
         "${parsed.from_image}@${dig}"
     } else {

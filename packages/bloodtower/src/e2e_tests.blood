@@ -160,6 +160,13 @@ priv fn dispatch_mock_docker(
     if method == "GET" && target.starts_with("/images/") && target.ends_with("/json") {
         let enc_ref: view str = target[8..(target.len() - 5)]
         let decoded = url_decode_simple(enc_ref.to_owned())
+        if decoded == "sha256:localonly555" {
+            return (200u16, "OK", false, "{\"Id\":\"sha256:localonly555\",\"RepoDigests\":[],\"RepoTags\":[\"bitblood:local\"]}")
+        }
+        if decoded.starts_with("sha256:") {
+            let resp = "{\"Id\":\"${decoded}\",\"RepoDigests\":[\"registry/img@${decoded}\"],\"RepoTags\":[]}"
+            return (200u16, "OK", false, resp)
+        }
         let img_id = match st.registry_image_ids.get_view(decoded) {
             .Some(v) => v.to_owned(),
             .None => {
@@ -376,6 +383,19 @@ test "e2e unix-socket docker: unchanged skip, full update with cleanup, and moni
             networks_json: "{\"compose_default\":{}}",
         })
 
+        // Container 5: enabled local-only image (RepoDigests: []) -> skips cleanly without pulling.
+        init_state.containers.push(MockContainer {
+            id: "555555555555eeee",
+            name: "transmission",
+            image: "bitblood:local",
+            image_id: "sha256:localonly555",
+            running: true,
+            health_status: .Some("healthy"),
+            labels: make_enabled_labels(false),
+            host_config_json: "{\"NetworkMode\":\"container:bloodvpn\"}",
+            networks_json: "{}",
+        })
+
         init_state.registry_image_ids.insert("lscr.io/linuxserver/duckdns:latest", "sha256:same111")
         init_state.registry_image_ids.insert("lscr.io/linuxserver/jellyfin:latest", "sha256:newjf999")
         init_state.registry_image_ids.insert("lscr.io/linuxserver/sonarr:latest", "sha256:newson999")
@@ -413,9 +433,9 @@ test "e2e unix-socket docker: unchanged skip, full update with cleanup, and moni
             std.sync.Shared.with(stop) { a => a.store(true, std.sync.Ordering.Relaxed) }
             srv_task.join_ok()
 
-            assert cycle.run.scanned == 3
+            assert cycle.run.scanned == 4
             assert cycle.run.updated == 1
-            assert cycle.run.skipped == 1
+            assert cycle.run.skipped == 2
             assert cycle.run.dry_run_updates == 1
             assert cycle.run.rolled_back == 0
             assert cycle.run.failed == 0

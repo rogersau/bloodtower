@@ -1,6 +1,6 @@
 # BloodTower
 
-**BloodTower** (`v0.1.0`) is an open-source, first-party [Blood](https://blood-lang.org) drop-in replacement for [Watchtower](https://github.com/nickfedor/watchtower) — built as a companion reference project to [BitBlood](https://github.com/anomalyco/bitblood).
+**BloodTower** (`v0.1.0`) is an open-source, first-party [Blood](https://blood-lang.org) drop-in replacement for [Watchtower](https://github.com/nickfedor/watchtower) — built as a companion reference project to [BitBlood](https://github.com/rogersau/bitblood).
 
 It watches Docker containers over `/var/run/docker.sock`, pulls updated OCI images on a 5- or 6-field timezone-aware cron schedule, losslessly recreates updated containers (preserving mounts, env, ports, GPU `DeviceRequests`, networks, labels, and restart policies), verifies running/healthcheck status with **automatic rollback** on failure, persists update history in `bsqlite`, sends optional webhook notifications, and serves a minimal built-in dark Web UI + JSON API.
 

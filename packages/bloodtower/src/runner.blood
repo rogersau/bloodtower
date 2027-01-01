@@ -188,6 +188,29 @@ needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
         inspect_info.image_id.clone()
     }
 
+    // Detect locally-built images (no RepoDigests in Docker daemon) so checking all host
+    // containers skips local-only images (e.g. `bitblood:local`, `bloodvpn:local`) cleanly
+    // instead of failing on remote registry pull attempts.
+    let old_repo_digests: Vec<str> = []
+    if !pol.no_pull && !old_image_id.is_empty() {
+        if (try client.inspect_image(old_image_id)) is .Ok(cur_img) {
+            if cur_img.repo_digests.is_empty() {
+                std.sys.Stdio.eprintln("bloodtower: [${norm_name}] skipped — local-only image (no registry digest)")
+                return bloodtower.history.ContainerEventRecord {
+                    timestamp: now_unix_secs(),
+                    container_name: norm_name,
+                    container_id: bloodtower_core.short_id(inspect_info.id),
+                    image: image_ref,
+                    old_digest: bloodtower_core.short_id(old_image_id),
+                    new_digest: bloodtower_core.short_id(old_image_id),
+                    outcome: "skipped",
+                    detail: "local-only image (no registry digest)",
+                }
+            }
+            old_repo_digests = cur_img.repo_digests
+        }
+    }
+
     // Prepare lossless recreate payload and extra networks before touching the container.
     let recreate_payload_res = try bloodtower_core.docker_api.build_recreate_payload(inspect_raw, image_ref)
     let recreate_payload = match recreate_payload_res {
@@ -217,6 +240,7 @@ needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
         container_name: norm_name.clone(),
         image_ref: image_ref.clone(),
         old_image_id: old_image_id.clone(),
+        old_repo_digests,
         was_running: inspect_info.running,
         monitor_only,
         cleanup: cfg.cleanup,
